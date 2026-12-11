@@ -44,7 +44,7 @@ interface MapPoint {
 }
 
 function buildRoutePoints(stops: ItineraryStop[], width: number, height: number): MapPoint[] {
-  const padX = 28;
+  const padX = 36;
   const usableW = Math.max(120, width - padX * 2);
 
   if (stops.length === 0) return [];

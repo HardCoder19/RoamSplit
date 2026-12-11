@@ -434,9 +434,15 @@ export const JourneyScreen: React.FC = () => {
             <Ionicons name="chevron-down" size={17} color={COLORS.inkSecondary} />
           </View>
           <Text style={styles.subtitle} numberOfLines={1}>
-            {activeTrip.destinationSummary.replace(/\s*[•·]\s*\d+\s+stops?/i, '')} ·{' '}
-            {activeTrip.stops.length}{' '}
-            {activeTrip.stops.length === 1 ? 'stop' : 'stops'}
+            {(() => {
+              const cleaned = activeTrip.destinationSummary
+                .replace(/\s*[•·]?\s*\d+\s+(?:animated\s+)?stops?/gi, '')
+                .trim();
+              const stopCountText = `${activeTrip.stops.length} ${
+                activeTrip.stops.length === 1 ? 'stop' : 'stops'
+              }`;
+              return cleaned ? `${cleaned} · ${stopCountText}` : stopCountText;
+            })()}
           </Text>
         </TouchableOpacity>
 

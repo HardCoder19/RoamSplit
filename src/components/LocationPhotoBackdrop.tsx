@@ -26,6 +26,15 @@ interface Props {
   blurBottomHeight?: number;
 }
 
+const NATIVE_BLUR_STEPS = [
+  { heightRatio: 1.08, blurRadius: 3, opacity: 0.18 },
+  { heightRatio: 0.94, blurRadius: 6, opacity: 0.28 },
+  { heightRatio: 0.8, blurRadius: 9, opacity: 0.38 },
+  { heightRatio: 0.66, blurRadius: 12, opacity: 0.52 },
+  { heightRatio: 0.52, blurRadius: 16, opacity: 0.68 },
+  { heightRatio: 0.38, blurRadius: 20, opacity: 0.86 },
+];
+
 const webProgressiveBlurStyle = {
   backdropFilter: 'blur(14px)',
   WebkitBackdropFilter: 'blur(14px)',
@@ -153,19 +162,28 @@ export const LocationPhotoBackdrop: React.FC<Props> = ({
               ]}
             />
           ) : (
-            <View
-              style={[
-                styles.bottomBlurLayer,
-                { height: blurBottomHeight, overflow: 'hidden' },
-              ]}
-            >
-              <Image
-                source={photoSource}
-                style={[styles.nativeBlurredPhoto, { height }]}
-                resizeMode="cover"
-                blurRadius={16}
-              />
-            </View>
+            <>
+              {NATIVE_BLUR_STEPS.map((step, idx) => (
+                <View
+                  key={idx}
+                  style={[
+                    styles.bottomBlurLayer,
+                    {
+                      height: Math.min(height, Math.round(blurBottomHeight * step.heightRatio)),
+                      overflow: 'hidden',
+                      opacity: step.opacity,
+                    },
+                  ]}
+                >
+                  <Image
+                    source={photoSource}
+                    style={[styles.nativeBlurredPhoto, { height }]}
+                    resizeMode="cover"
+                    blurRadius={step.blurRadius}
+                  />
+                </View>
+              ))}
+            </>
           )}
         </Animated.View>
       ) : null}
