@@ -1,0 +1,200 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Animated,
+  Image,
+  ImageSourcePropType,
+  Platform,
+  StyleSheet,
+  View,
+  ViewStyle,
+} from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
+import { DestinationTheme } from '../types';
+import { DESTINATION_THEMES } from '../theme/colors';
+import {
+  fetchLocationPhoto,
+  getCachedLocationPhoto,
+  NATIVE_PHOTO_HEADERS,
+} from '../utils/locationPhoto';
+
+interface Props {
+  placeName: string;
+  country?: string;
+  theme: DestinationTheme;
+  imageUrl?: string;
+  height?: number;
+  blurBottomHeight?: number;
+}
+
+const webProgressiveBlurStyle = {
+  backdropFilter: 'blur(14px)',
+  WebkitBackdropFilter: 'blur(14px)',
+  maskImage:
+    'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.6) 28%, rgba(0,0,0,0.95) 58%, black 100%)',
+  WebkitMaskImage:
+    'linear-gradient(to bottom, transparent 0%, rgba(0,0,0,0.6) 28%, rgba(0,0,0,0.95) 58%, black 100%)',
+} as unknown as ViewStyle;
+
+function buildImageSource(uri: string): ImageSourcePropType {
+  return Platform.OS === 'web'
+    ? { uri }
+    : { uri, headers: NATIVE_PHOTO_HEADERS };
+}
+
+export const LocationPhotoBackdrop: React.FC<Props> = ({
+  placeName,
+  country,
+  theme,
+  imageUrl,
+  height = 224,
+  blurBottomHeight = 126,
+}) => {
+  const initialUrl = imageUrl ?? getCachedLocationPhoto(placeName, country) ?? null;
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(initialUrl);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const activeUrlRef = useRef<string | null>(initialUrl);
+  const loadedUrlRef = useRef<string | null>(null);
+  const fadeAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    let active = true;
+    setLoadFailed(false);
+
+    const applyUrl = (url: string | null) => {
+      if (!active) return;
+      const changed = url !== activeUrlRef.current;
+      activeUrlRef.current = url;
+      setResolvedUrl(url);
+      if (url && url === loadedUrlRef.current) {
+        fadeAnim.setValue(1);
+      } else if (changed) {
+        fadeAnim.setValue(0);
+      }
+    };
+
+    if (imageUrl) {
+      applyUrl(imageUrl);
+      return;
+    }
+
+    const hit = getCachedLocationPhoto(placeName, country);
+    if (hit !== undefined) {
+      applyUrl(hit);
+      return;
+    }
+
+    applyUrl(null);
+    fetchLocationPhoto(placeName, country, theme).then((url) => {
+      applyUrl(url);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [placeName, country, theme, imageUrl, fadeAnim]);
+
+  const handleImageLoad = () => {
+    loadedUrlRef.current = resolvedUrl;
+    Animated.timing(fadeAnim, {
+      toValue: 1,
+      duration: 240,
+      useNativeDriver: Platform.OS !== 'web',
+    }).start();
+  };
+
+  const handleImageError = () => {
+    if (imageUrl && resolvedUrl === imageUrl) {
+      fetchLocationPhoto(placeName, country, theme).then((fallbackUrl) => {
+        if (fallbackUrl && fallbackUrl !== imageUrl) {
+          activeUrlRef.current = fallbackUrl;
+          fadeAnim.setValue(0);
+          setResolvedUrl(fallbackUrl);
+        } else {
+          setLoadFailed(true);
+        }
+      });
+      return;
+    }
+    setLoadFailed(true);
+  };
+
+  const config = DESTINATION_THEMES[theme] ?? DESTINATION_THEMES.city;
+  const photoSource = resolvedUrl ? buildImageSource(resolvedUrl) : null;
+
+  return (
+    <View style={[styles.container, { height }]} pointerEvents="none">
+      {/* Subtle atmospheric base while loading or offline */}
+      <LinearGradient
+        colors={config.skyColors}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 1, y: 1 }}
+        style={StyleSheet.absoluteFill}
+      />
+
+      {photoSource && !loadFailed ? (
+        <Animated.View style={[StyleSheet.absoluteFill, { opacity: fadeAnim }]}>
+          {/* Sharp full-bleed photo */}
+          <Image
+            key={resolvedUrl}
+            source={photoSource}
+            style={styles.photo}
+            resizeMode="cover"
+            onLoad={handleImageLoad}
+            onError={handleImageError}
+          />
+
+          {/* Soft progressive blur behind the bottom text section */}
+          {Platform.OS === 'web' ? (
+            <View
+              style={[
+                styles.bottomBlurLayer,
+                { height: blurBottomHeight },
+                webProgressiveBlurStyle,
+              ]}
+            />
+          ) : (
+            <View
+              style={[
+                styles.bottomBlurLayer,
+                { height: blurBottomHeight, overflow: 'hidden' },
+              ]}
+            >
+              <Image
+                source={photoSource}
+                style={[styles.nativeBlurredPhoto, { height }]}
+                resizeMode="cover"
+                blurRadius={16}
+              />
+            </View>
+          )}
+        </Animated.View>
+      ) : null}
+    </View>
+  );
+};
+
+const styles = StyleSheet.create({
+  container: {
+    width: '100%',
+    overflow: 'hidden',
+    position: 'relative',
+    backgroundColor: '#15181F',
+  },
+  photo: {
+    width: '100%',
+    height: '100%',
+  },
+  bottomBlurLayer: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+  },
+  nativeBlurredPhoto: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    width: '100%',
+  },
+});

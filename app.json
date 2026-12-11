@@ -1,25 +1,57 @@
 {
   "expo": {
-    "name": "roamsplit",
+    "name": "RoamSplit",
     "slug": "roamsplit",
+    "scheme": "roamsplit",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "bundleIdentifier": "com.roamsplit.app",
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "RoamSplit uses your camera to scan receipts and bills for automatic expense splitting.",
+        "NSPhotoLibraryUsageDescription": "RoamSplit accesses your photo library so you can upload bill photos and payment screenshots to the AI assistant."
+      }
     },
     "android": {
+      "package": "com.roamsplit.app",
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#171614",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "softwareKeyboardLayoutMode": "resize",
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
+        "android.permission.RECORD_AUDIO"
+      ]
     },
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow RoamSplit to access your photos to scan bills and payment screenshots.",
+          "cameraPermission": "Allow RoamSplit to use your camera to capture receipts for splitting."
+        }
+      ],
+      "expo-web-browser",
+      "./plugins/withSpendNotificationListener"
+    ],
     "web": {
-      "favicon": "./assets/favicon.png"
-    }
+      "favicon": "./assets/favicon.png",
+      "bundler": "metro"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "d994016b-872f-4944-9fdd-82c175795196"
+      }
+    },
+    "owner": "hardcoder0219"
   }
 }

@@ -1,0 +1,36 @@
+{
+  "cli": {
+    "version": ">= 14.0.0",
+    "appVersionSource": "local"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      }
+    },
+    "preview": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_SUPABASE_URL": "https://zrgwcqmrzncmkmayvxzp.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_kUnTclgTw1YzCM7jNRgYBA_hARP7VYp",
+        "EXPO_PUBLIC_GEMINI_MODEL": "gemini-3.5-flash-lite"
+      }
+    },
+    "production": {
+      "android": {
+        "buildType": "app-bundle"
+      },
+      "env": {
+        "EXPO_PUBLIC_SUPABASE_URL": "https://zrgwcqmrzncmkmayvxzp.supabase.co",
+        "EXPO_PUBLIC_SUPABASE_ANON_KEY": "sb_publishable_kUnTclgTw1YzCM7jNRgYBA_hARP7VYp",
+        "EXPO_PUBLIC_GEMINI_MODEL": "gemini-3.5-flash-lite"
+      }
+    }
+  }
+}
