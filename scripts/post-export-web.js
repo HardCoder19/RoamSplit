@@ -35,6 +35,8 @@ if (fs.existsSync(indexPath)) {
     '<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />',
     '<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />',
     '<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />',
+    '<script>window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };</script>',
+    '<script defer src="/_vercel/insights/script.js"></script>',
   ].join('\n    ');
 
   if (!html.includes('apple-touch-icon.png')) {
