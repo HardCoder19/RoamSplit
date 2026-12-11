@@ -40,16 +40,20 @@ export const CrewSettingsScreen: React.FC = () => {
     isTripOwner,
     addFriend,
     removeFriend,
+    leaveTrip,
+    deleteTrip,
     updateMyAvatar,
     removeMyAvatar,
     settings,
     updateSettings,
     cloudStatus,
     isSigningOut,
+    isDeletingAccount,
     signInGoogle,
     signInCloud,
     signUpCloud,
     signOut,
+    deleteAccount,
     syncNow,
     joinTripByCode,
     queueSpendAlert,
@@ -70,6 +74,12 @@ export const CrewSettingsScreen: React.FC = () => {
   const [pendingCropUri, setPendingCropUri] = useState<string | null>(null);
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [avatarFeedback, setAvatarFeedback] = useState<string | null>(null);
+
+  const [leaveTripConfirm, setLeaveTripConfirm] = useState(false);
+  const [deleteTripConfirm, setDeleteTripConfirm] = useState(false);
+  const [deleteAccountConfirm, setDeleteAccountConfirm] = useState(false);
+  const [dangerBusy, setDangerBusy] = useState(false);
+  const [dangerError, setDangerError] = useState<string | null>(null);
 
   const [openSection, setOpenSection] = useState<'spends' | 'ai' | null>(null);
 
@@ -225,6 +235,40 @@ export const CrewSettingsScreen: React.FC = () => {
     }
   };
 
+  const handleConfirmLeaveTrip = async () => {
+    setDangerError(null);
+    setDangerBusy(true);
+    const err = await leaveTrip();
+    setDangerBusy(false);
+    if (err) {
+      setDangerError(err);
+    } else {
+      setLeaveTripConfirm(false);
+    }
+  };
+
+  const handleConfirmDeleteTrip = async () => {
+    setDangerError(null);
+    setDangerBusy(true);
+    const err = await deleteTrip();
+    setDangerBusy(false);
+    if (err) {
+      setDangerError(err);
+    } else {
+      setDeleteTripConfirm(false);
+    }
+  };
+
+  const handleConfirmDeleteAccount = async () => {
+    setDangerError(null);
+    const err = await deleteAccount();
+    if (err) {
+      setDangerError(err);
+    } else {
+      setDeleteAccountConfirm(false);
+    }
+  };
+
   const toggleSection = (key: 'spends' | 'ai') => {
     setOpenSection((prev) => (prev === key ? null : key));
   };
@@ -326,7 +370,7 @@ export const CrewSettingsScreen: React.FC = () => {
                 <TouchableOpacity
                   style={[styles.fullBtn, { flex: 1, marginTop: 0 }]}
                   onPress={syncNow}
-                  disabled={isSigningOut}
+                  disabled={isSigningOut || isDeletingAccount}
                 >
                   <Text style={styles.fullBtnText}>Sync now</Text>
                 </TouchableOpacity>
@@ -336,13 +380,25 @@ export const CrewSettingsScreen: React.FC = () => {
                     { flex: 1, opacity: isSigningOut ? 0.65 : 1 },
                   ]}
                   onPress={signOut}
-                  disabled={isSigningOut}
+                  disabled={isSigningOut || isDeletingAccount}
                 >
                   <Text style={styles.secondaryBtnText}>
                     {isSigningOut ? 'Syncing...' : 'Sign out'}
                   </Text>
                 </TouchableOpacity>
               </View>
+
+              <TouchableOpacity
+                style={styles.dangerLinkBtn}
+                onPress={() => {
+                  setDangerError(null);
+                  setDeleteAccountConfirm(true);
+                }}
+                disabled={isSigningOut || isDeletingAccount}
+                activeOpacity={0.7}
+              >
+                <Text style={styles.dangerLinkText}>Delete account</Text>
+              </TouchableOpacity>
             </View>
           ) : (
             <View style={styles.cardPad}>
@@ -500,6 +556,17 @@ export const CrewSettingsScreen: React.FC = () => {
                     >
                       <Ionicons name="close" size={17} color={COLORS.inkMuted} />
                     </TouchableOpacity>
+                  ) : isMe && !isTripOwner ? (
+                    <TouchableOpacity
+                      onPress={() => {
+                        setDangerError(null);
+                        setLeaveTripConfirm(true);
+                      }}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      accessibilityLabel="Leave trip"
+                    >
+                      <Ionicons name="close" size={17} color={COLORS.danger} />
+                    </TouchableOpacity>
                   ) : null}
                 </View>
               );
@@ -533,6 +600,19 @@ export const CrewSettingsScreen: React.FC = () => {
                 </Text>
               </TouchableOpacity>
             </View>
+            {isTripOwner ? (
+              <TouchableOpacity
+                style={[styles.deleteTripRow, styles.topDivider]}
+                onPress={() => {
+                  setDangerError(null);
+                  setDeleteTripConfirm(true);
+                }}
+                activeOpacity={0.75}
+              >
+                <Ionicons name="trash-outline" size={16} color={COLORS.danger} />
+                <Text style={styles.deleteTripRowText}>Delete trip</Text>
+              </TouchableOpacity>
+            ) : null}
           </View>
         </View>
       ) : null}
@@ -818,6 +898,114 @@ export const CrewSettingsScreen: React.FC = () => {
         onCancel={() => setPendingCropUri(null)}
         onConfirm={(res) => void handleConfirmCroppedAvatar(res)}
       />
+
+      {/* Leave Trip Confirmation Sheet */}
+      <AnimatedSheetModal
+        visible={leaveTripConfirm}
+        onClose={() => {
+          if (!dangerBusy) setLeaveTripConfirm(false);
+        }}
+      >
+        <Text style={styles.sheetTitle}>Leave trip?</Text>
+        <Text style={styles.confirmBody}>
+          You'll be removed from{' '}
+          <Text style={styles.confirmBold}>{activeTrip?.name || 'this trip'}</Text>{' '}
+          and it will no longer appear in your trips list. You can rejoin later with the
+          invite code.
+        </Text>
+        {dangerError ? <Text style={styles.errorText}>{dangerError}</Text> : null}
+        <View style={styles.confirmActions}>
+          <TouchableOpacity
+            style={styles.confirmCancelBtn}
+            onPress={() => setLeaveTripConfirm(false)}
+            disabled={dangerBusy}
+          >
+            <Text style={styles.sheetCancelText}>Cancel</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.confirmDangerBtn, dangerBusy && { opacity: 0.65 }]}
+            onPress={() => void handleConfirmLeaveTrip()}
+            disabled={dangerBusy}
+          >
+            {dangerBusy ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <Text style={styles.confirmDangerText}>Leave trip</Text>
+            )}
+          </TouchableOpacity>
+        </View>
+      </AnimatedSheetModal>
+
+      {/* Delete Hosted Trip Confirmation Sheet */}
+      <AnimatedSheetModal
+        visible={deleteTripConfirm}
+        onClose={() => {
+          if (!dangerBusy) setDeleteTripConfirm(false);
+        }}
+      >
+        <Text style={styles.sheetTitle}>Delete trip?</Text>
+        <Text style={styles.confirmBody}>
+          This permanently deletes{' '}
+          <Text style={styles.confirmBold}>{activeTrip?.name || 'this trip'}</Text>,
+          including all stops, expenses, and receipt photos for everyone in the crew.
+        </Text>
+        {dangerError ? <Text style={styles.errorText}>{dangerError}</Text> : null}
+        <View style={styles.confirmActions}>
+          <TouchableOpacity
+            style={styles.confirmCancelBtn}
+            onPress={() => setDeleteTripConfirm(false)}
+            disabled={dangerBusy}
+          >
+            <Text style={styles.sheetCancelText}>Cancel</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.confirmDangerBtn, dangerBusy && { opacity: 0.65 }]}
+            onPress={() => void handleConfirmDeleteTrip()}
+            disabled={dangerBusy}
+          >
+            {dangerBusy ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <Text style={styles.confirmDangerText}>Delete trip</Text>
+            )}
+          </TouchableOpacity>
+        </View>
+      </AnimatedSheetModal>
+
+      {/* Delete Account Confirmation Sheet */}
+      <AnimatedSheetModal
+        visible={deleteAccountConfirm}
+        onClose={() => {
+          if (!isDeletingAccount) setDeleteAccountConfirm(false);
+        }}
+      >
+        <Text style={styles.sheetTitle}>Delete account permanently?</Text>
+        <Text style={styles.confirmBody}>
+          This permanently deletes your RoamSplit account, profile photo, and any trips
+          you created, and removes you from trips you joined. This cannot be undone.
+        </Text>
+        {dangerError ? <Text style={styles.errorText}>{dangerError}</Text> : null}
+        <View style={styles.confirmActions}>
+          <TouchableOpacity
+            style={styles.confirmCancelBtn}
+            onPress={() => setDeleteAccountConfirm(false)}
+            disabled={isDeletingAccount}
+          >
+            <Text style={styles.sheetCancelText}>Cancel</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.confirmDangerBtn, isDeletingAccount && { opacity: 0.65 }]}
+            onPress={() => void handleConfirmDeleteAccount()}
+            disabled={isDeletingAccount}
+          >
+            {isDeletingAccount ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <Text style={styles.confirmDangerText}>Delete account</Text>
+            )}
+          </TouchableOpacity>
+        </View>
+      </AnimatedSheetModal>
     </ScrollView>
   );
 };
@@ -967,6 +1155,64 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '600',
     color: COLORS.inkSecondary,
+  },
+  dangerLinkBtn: {
+    alignSelf: 'center',
+    paddingVertical: 4,
+    marginTop: 2,
+  },
+  dangerLinkText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: COLORS.danger,
+  },
+  deleteTripRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  deleteTripRowText: {
+    fontSize: 13.5,
+    fontWeight: '600',
+    color: COLORS.danger,
+  },
+  confirmBody: {
+    fontSize: 13.5,
+    color: COLORS.inkSecondary,
+    lineHeight: 20,
+  },
+  confirmBold: {
+    fontWeight: '700',
+    color: COLORS.ink,
+  },
+  confirmActions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 4,
+  },
+  confirmCancelBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 10,
+    backgroundColor: COLORS.surfaceMuted,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confirmDangerBtn: {
+    flex: 1.2,
+    paddingVertical: 12,
+    borderRadius: 10,
+    backgroundColor: COLORS.danger,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confirmDangerText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#FFFFFF',
   },
   googleBtn: {
     flexDirection: 'row',

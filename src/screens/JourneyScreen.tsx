@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
   ScrollView,
   StyleSheet,
   Text,
@@ -14,7 +15,7 @@ import { AnimatedSheetModal } from '../components/AnimatedSheetModal';
 import { BrandLogo } from '../components/BrandLogo';
 import { MemberAvatar } from '../components/MemberAvatar';
 import { COLORS, DESTINATION_THEMES } from '../theme/colors';
-import { DestinationTheme, ItineraryStop, TransportMode } from '../types';
+import { DestinationTheme, ItineraryStop, TransportMode, Trip } from '../types';
 import { inferThemeFromText } from '../services/gemini';
 import { formatMoney } from '../utils/settlements';
 import {
@@ -55,8 +56,10 @@ export const JourneyScreen: React.FC = () => {
   const {
     trips,
     activeTrip,
+    canDeleteTrip,
     selectTrip,
     createTrip,
+    deleteTrip,
     joinTripByCode,
     addStop,
     updateStop,
@@ -71,6 +74,9 @@ export const JourneyScreen: React.FC = () => {
   } = useApp();
 
   const [tripSwitcherModal, setTripSwitcherModal] = useState(false);
+  const [tripPendingDelete, setTripPendingDelete] = useState<Trip | null>(null);
+  const [deleteTripBusy, setDeleteTripBusy] = useState(false);
+  const [deleteTripError, setDeleteTripError] = useState<string | null>(null);
   const [newTripModal, setNewTripModal] = useState(false);
   const [tripNameInput, setTripNameInput] = useState('');
   const [tripSummaryInput, setTripSummaryInput] = useState('');
@@ -172,6 +178,19 @@ export const JourneyScreen: React.FC = () => {
     setNewTripModal(false);
     setPendingAiIntent('new-trip-doc');
     setActiveTab('ai');
+  };
+
+  const handleConfirmDeleteTrip = async () => {
+    if (!tripPendingDelete) return;
+    setDeleteTripError(null);
+    setDeleteTripBusy(true);
+    const err = await deleteTrip(tripPendingDelete.id);
+    setDeleteTripBusy(false);
+    if (err) {
+      setDeleteTripError(err);
+    } else {
+      setTripPendingDelete(null);
+    }
   };
 
   const handleCreateTrip = () => {
@@ -706,26 +725,46 @@ export const JourneyScreen: React.FC = () => {
         <View style={styles.tripList}>
           {trips.map((t) => {
             const selected = t.id === activeTrip.id;
+            const isHost = canDeleteTrip(t);
             return (
-              <TouchableOpacity
+              <View
                 key={t.id}
                 style={[styles.tripOption, selected && styles.tripOptionActive]}
-                onPress={() => {
-                  selectTrip(t.id);
-                  setTripSwitcherModal(false);
-                }}
               >
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.tripOptionName}>{t.name}</Text>
-                  <Text style={styles.tripOptionSub}>
-                    {t.destinationSummary} · {t.stops.length}{' '}
-                    {t.stops.length === 1 ? 'stop' : 'stops'} · {t.currency}
-                  </Text>
-                </View>
-                {selected ? (
-                  <Ionicons name="checkmark" size={18} color={COLORS.primary} />
+                <TouchableOpacity
+                  style={styles.tripOptionMain}
+                  onPress={() => {
+                    selectTrip(t.id);
+                    setTripSwitcherModal(false);
+                  }}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.tripOptionName}>{t.name}</Text>
+                    <Text style={styles.tripOptionSub}>
+                      {t.destinationSummary} · {t.stops.length}{' '}
+                      {t.stops.length === 1 ? 'stop' : 'stops'} · {t.currency}
+                    </Text>
+                  </View>
+                  {selected ? (
+                    <Ionicons name="checkmark" size={18} color={COLORS.primary} />
+                  ) : null}
+                </TouchableOpacity>
+
+                {isHost ? (
+                  <TouchableOpacity
+                    style={styles.tripDeleteIconBtn}
+                    onPress={() => {
+                      setTripSwitcherModal(false);
+                      setDeleteTripError(null);
+                      setTimeout(() => setTripPendingDelete(t), 160);
+                    }}
+                    hitSlop={{ top: 8, bottom: 8, left: 6, right: 8 }}
+                    accessibilityLabel={`Delete ${t.name}`}
+                  >
+                    <Ionicons name="trash-outline" size={16} color={COLORS.danger} />
+                  </TouchableOpacity>
                 ) : null}
-              </TouchableOpacity>
+              </View>
             );
           })}
         </View>
@@ -1067,6 +1106,46 @@ export const JourneyScreen: React.FC = () => {
             onPress={handleSaveEditedStop}
           >
             <Text style={styles.modalSaveText}>Save</Text>
+          </TouchableOpacity>
+        </View>
+      </AnimatedSheetModal>
+
+      {/* Delete Hosted Trip Confirmation Sheet */}
+      <AnimatedSheetModal
+        visible={Boolean(tripPendingDelete)}
+        onClose={() => {
+          if (!deleteTripBusy) setTripPendingDelete(null);
+        }}
+      >
+        <Text style={styles.modalTitle}>Delete trip?</Text>
+        <Text style={styles.deleteTripBody}>
+          This permanently deletes{' '}
+          <Text style={styles.deleteTripBold}>
+            {tripPendingDelete?.name || 'this trip'}
+          </Text>
+          , including all stops, expenses, and receipts for everyone in the crew.
+        </Text>
+        {deleteTripError ? (
+          <Text style={styles.feedbackText}>{deleteTripError}</Text>
+        ) : null}
+        <View style={styles.modalActions}>
+          <TouchableOpacity
+            style={styles.modalCancelBtn}
+            onPress={() => setTripPendingDelete(null)}
+            disabled={deleteTripBusy}
+          >
+            <Text style={styles.modalCancelText}>Cancel</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.modalDangerBtn, deleteTripBusy && { opacity: 0.65 }]}
+            onPress={() => void handleConfirmDeleteTrip()}
+            disabled={deleteTripBusy}
+          >
+            {deleteTripBusy ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <Text style={styles.modalDangerText}>Delete trip</Text>
+            )}
           </TouchableOpacity>
         </View>
       </AnimatedSheetModal>
@@ -1576,10 +1655,47 @@ const styles = StyleSheet.create({
   tripOption: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 12,
     borderRadius: 12,
     borderWidth: 1,
     borderColor: COLORS.borderSubtle,
+    overflow: 'hidden',
+  },
+  tripOptionMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 12,
+    gap: 8,
+  },
+  tripDeleteIconBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 14,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderLeftWidth: StyleSheet.hairlineWidth,
+    borderLeftColor: COLORS.borderSubtle,
+  },
+  deleteTripBody: {
+    fontSize: 13.5,
+    color: COLORS.inkSecondary,
+    lineHeight: 20,
+  },
+  deleteTripBold: {
+    fontWeight: '700',
+    color: COLORS.ink,
+  },
+  modalDangerBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 10,
+    backgroundColor: COLORS.danger,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalDangerText: {
+    fontWeight: '600',
+    color: '#FFFFFF',
+    fontSize: 14,
   },
   tripOptionActive: {
     backgroundColor: COLORS.bg,

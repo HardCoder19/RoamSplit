@@ -26,12 +26,15 @@ import { MEMBER_PALETTE } from '../theme/colors';
 import {
   clearProfileAvatar,
   CloudSyncStatus,
+  deleteAccountCloud,
+  deleteTripCloud,
   extractUserDisplay,
   fetchCloudTrips,
   fetchTripByInviteCode,
   fetchUserProfileAvatar,
   getCurrentSession,
   isSupabaseConfigured,
+  leaveTripCloud,
   signInWithEmail,
   signInWithGoogle,
   signOutCloud,
@@ -68,6 +71,7 @@ interface AppContextValue {
   trips: Trip[];
   activeTrip: Trip | null;
   isTripOwner: boolean;
+  canDeleteTrip: (trip: Trip) => boolean;
   selectTrip: (tripId: string) => void;
   createTrip: (input: {
     name: string;
@@ -75,6 +79,8 @@ interface AppContextValue {
     currency?: string;
     stops?: Omit<ItineraryStop, 'id'>[];
   }) => Trip;
+  leaveTrip: (tripId?: string) => Promise<string | null>;
+  deleteTrip: (tripId?: string) => Promise<string | null>;
   addStop: (stop: Omit<ItineraryStop, 'id'>) => void;
   updateStop: (stopId: string, patch: Partial<Omit<ItineraryStop, 'id'>>) => void;
   removeStop: (stopId: string) => void;
@@ -110,11 +116,13 @@ interface AppContextValue {
   updateSettings: (patch: Partial<AppSettings>) => void;
   cloudStatus: CloudSyncStatus;
   isSigningOut: boolean;
+  isDeletingAccount: boolean;
   signedOutNotice: string | null;
   signInGoogle: () => Promise<string | null>;
   signInCloud: (email: string, password: string) => Promise<string | null>;
   signUpCloud: (email: string, password: string, displayName: string) => Promise<string | null>;
   signOut: () => Promise<void>;
+  deleteAccount: () => Promise<string | null>;
   syncNow: () => Promise<void>;
   joinTripByCode: (code: string) => Promise<string | null>;
   focusedStopIndex: number;
@@ -317,6 +325,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     syncError: null,
   });
   const [isSigningOut, setIsSigningOut] = useState(false);
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
   const [signedOutNotice, setSignedOutNotice] = useState<string | null>(null);
   const tripsRef = useRef<Trip[]>(trips);
   useEffect(() => {
@@ -553,6 +562,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [trips, activeTripId]
   );
 
+  const canDeleteTrip = useCallback(
+    (trip: Trip) => checkIsTripOwner(trip, cloudStatus.userId, settings.currentUserId),
+    [cloudStatus.userId, settings.currentUserId]
+  );
+
   const isTripOwner = useMemo<boolean>(
     () => checkIsTripOwner(activeTrip, cloudStatus.userId, settings.currentUserId),
     [activeTrip, cloudStatus.userId, settings.currentUserId]
@@ -599,18 +613,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     settings.currentUserId,
   ]);
 
-  // Realtime cloud subscription for active trip (merges concurrent edits safely)
+  // Realtime cloud subscription for active trip (merges concurrent edits & handles host deletion)
   useEffect(() => {
     if (!cloudStatus.configured || !cloudStatus.authenticated || !activeTrip?.id) return;
 
-    const unsubscribe = subscribeToTripRealtime(activeTrip.id, (remoteTrip) => {
-      setTrips((prev) =>
-        prev.map((t) =>
-          t.id === remoteTrip.id ? mergeTripSnapshots(t, remoteTrip) : t
-        )
-      );
-      setCloudStatus((prev) => ({ ...prev, lastSyncedAt: new Date().toISOString() }));
-    });
+    const unsubscribe = subscribeToTripRealtime(
+      activeTrip.id,
+      (remoteTrip) => {
+        setTrips((prev) =>
+          prev.map((t) =>
+            t.id === remoteTrip.id ? mergeTripSnapshots(t, remoteTrip) : t
+          )
+        );
+        setCloudStatus((prev) => ({ ...prev, lastSyncedAt: new Date().toISOString() }));
+      },
+      (deletedTripId) => {
+        setTrips((prev) => {
+          const remaining = prev.filter((t) => t.id !== deletedTripId);
+          setActiveTripId((curr) =>
+            curr === deletedTripId ? remaining[0]?.id ?? '' : curr
+          );
+          return remaining;
+        });
+        setFocusedStopIndex(0);
+      }
+    );
 
     return unsubscribe;
   }, [cloudStatus.configured, cloudStatus.authenticated, activeTrip?.id]);
@@ -772,6 +799,95 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       cloudStatus.authenticated,
       cloudStatus.userId,
       syncTripBackground,
+    ]
+  );
+
+  const removeTripLocally = useCallback((tripId: string) => {
+    setTrips((prev) => {
+      const remaining = prev.filter((t) => t.id !== tripId);
+      setActiveTripId((curr) => (curr === tripId ? remaining[0]?.id ?? '' : curr));
+      return remaining;
+    });
+    setFocusedStopIndex(0);
+  }, []);
+
+  const leaveTrip = useCallback(
+    async (tripId?: string): Promise<string | null> => {
+      const targetId = tripId || activeTrip?.id;
+      if (!targetId) return 'No trip selected.';
+      const target = tripsRef.current.find((t) => t.id === targetId);
+      if (!target) return 'Trip not found.';
+      if (checkIsTripOwner(target, cloudStatus.userId, settings.currentUserId)) {
+        return 'Hosts cannot leave their own trip. Delete the trip instead.';
+      }
+
+      const emailLower = cloudStatus.userEmail?.trim().toLowerCase() ?? '';
+      const removedIds: string[] = [];
+      const remainingMembers = target.members.filter((m) => {
+        const isMe =
+          (cloudStatus.userId && m.userId === cloudStatus.userId) ||
+          (emailLower && m.email && m.email.toLowerCase() === emailLower) ||
+          m.id === settings.currentUserId;
+        if (isMe) {
+          removedIds.push(m.id);
+          return false;
+        }
+        return true;
+      });
+
+      const updatedTrip: Trip = {
+        ...target,
+        members: remainingMembers,
+        deletedMemberIds: Array.from(
+          new Set([...(target.deletedMemberIds ?? []), ...removedIds])
+        ).slice(-200),
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (cloudStatus.configured && cloudStatus.authenticated) {
+        const { error } = await leaveTripCloud(updatedTrip);
+        if (error) return error;
+      }
+
+      removeTripLocally(targetId);
+      return null;
+    },
+    [
+      activeTrip?.id,
+      cloudStatus.userId,
+      cloudStatus.userEmail,
+      cloudStatus.configured,
+      cloudStatus.authenticated,
+      settings.currentUserId,
+      removeTripLocally,
+    ]
+  );
+
+  const deleteTrip = useCallback(
+    async (tripId?: string): Promise<string | null> => {
+      const targetId = tripId || activeTrip?.id;
+      if (!targetId) return 'No trip selected.';
+      const target = tripsRef.current.find((t) => t.id === targetId);
+      if (!target) return 'Trip not found.';
+      if (!checkIsTripOwner(target, cloudStatus.userId, settings.currentUserId)) {
+        return 'Only the trip host can delete this trip.';
+      }
+
+      if (cloudStatus.configured && cloudStatus.authenticated) {
+        const { error } = await deleteTripCloud(targetId);
+        if (error) return error;
+      }
+
+      removeTripLocally(targetId);
+      return null;
+    },
+    [
+      activeTrip?.id,
+      cloudStatus.userId,
+      cloudStatus.configured,
+      cloudStatus.authenticated,
+      settings.currentUserId,
+      removeTripLocally,
     ]
   );
 
@@ -1288,6 +1404,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     clearLocalUserData,
   ]);
 
+  const deleteAccount = useCallback(async (): Promise<string | null> => {
+    if (isDeletingAccount) return null;
+    setIsDeletingAccount(true);
+    try {
+      if (cloudStatus.configured && cloudStatus.authenticated) {
+        const { error } = await deleteAccountCloud();
+        if (error) return error;
+      }
+
+      await signOutCloud().catch(() => {});
+      await clearLocalUserData();
+      setSignedOutNotice('Your account and hosted trips have been permanently deleted.');
+      setCloudStatus((prev) => ({
+        ...prev,
+        authenticated: false,
+        userId: null,
+        userEmail: null,
+        userName: null,
+        userAvatarUrl: null,
+        lastSyncedAt: null,
+        syncError: null,
+      }));
+      return null;
+    } finally {
+      setIsDeletingAccount(false);
+    }
+  }, [
+    isDeletingAccount,
+    cloudStatus.configured,
+    cloudStatus.authenticated,
+    clearLocalUserData,
+  ]);
+
   const syncNow = useCallback(async () => {
     if (!cloudStatus.configured || !cloudStatus.authenticated) return;
     let pushErr: string | null = null;
@@ -1422,8 +1571,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       trips,
       activeTrip,
       isTripOwner,
+      canDeleteTrip,
       selectTrip,
       createTrip,
+      leaveTrip,
+      deleteTrip,
       addStop,
       updateStop,
       removeStop,
@@ -1445,11 +1597,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updateSettings,
       cloudStatus,
       isSigningOut,
+      isDeletingAccount,
       signedOutNotice,
       signInGoogle,
       signInCloud,
       signUpCloud,
       signOut,
+      deleteAccount,
       syncNow,
       joinTripByCode,
       focusedStopIndex,
@@ -1471,8 +1625,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       trips,
       activeTrip,
       isTripOwner,
+      canDeleteTrip,
       selectTrip,
       createTrip,
+      leaveTrip,
+      deleteTrip,
       addStop,
       updateStop,
       removeStop,
@@ -1494,11 +1651,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updateSettings,
       cloudStatus,
       isSigningOut,
+      isDeletingAccount,
       signedOutNotice,
       signInGoogle,
       signInCloud,
       signUpCloud,
       signOut,
+      deleteAccount,
       syncNow,
       joinTripByCode,
       focusedStopIndex,

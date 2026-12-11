@@ -485,7 +485,8 @@ export async function fetchCloudTrips(): Promise<{ trips: Trip[]; error: string 
 
 export function subscribeToTripRealtime(
   tripId: string,
-  onUpdate: (updatedTrip: Trip) => void
+  onUpdate: (updatedTrip: Trip) => void,
+  onDelete?: (deletedTripId: string) => void
 ): () => void {
   if (!supabase) return () => {};
 
@@ -500,6 +501,10 @@ export function subscribeToTripRealtime(
         filter: `id=eq.${tripId}`,
       },
       (payload) => {
+        if (payload.eventType === 'DELETE') {
+          onDelete?.(tripId);
+          return;
+        }
         const record = payload.new as { owner_id?: string | null; payload?: Trip } | null;
         if (record?.payload?.id) {
           onUpdate(attachOwnerId(record.payload, record.owner_id));
@@ -511,6 +516,96 @@ export function subscribeToTripRealtime(
   return () => {
     supabase.removeChannel(channel);
   };
+}
+
+/**
+ * Leaves a joined trip cleanly:
+ * 1. Pushes the updated trip payload (without this user in `members`) while RLS still allows UPDATE.
+ * 2. Deletes the user's membership row from `trip_memberships`.
+ */
+export async function leaveTripCloud(
+  updatedTripWithoutMe: Trip
+): Promise<{ error: string | null }> {
+  if (!supabase) return { error: null };
+  const { data: sessionData } = await supabase.auth.getSession();
+  const userId = sessionData.session?.user.id;
+  if (!userId) return { error: null };
+
+  // Update the trip snapshot first so friends see us removed from Members
+  await upsertTripToCloud(updatedTripWithoutMe).catch(() => {});
+
+  const { error } = await supabase
+    .from('trip_memberships')
+    .delete()
+    .eq('trip_id', updatedTripWithoutMe.id)
+    .eq('user_id', userId);
+
+  if (error) return { error: error.message };
+  return { error: null };
+}
+
+/**
+ * Permanently deletes a trip hosted (owned) by the signed-in user along with
+ * its cloud receipt/document storage folder.
+ */
+export async function deleteTripCloud(
+  tripId: string
+): Promise<{ error: string | null }> {
+  if (!supabase) return { error: null };
+  const { data: sessionData } = await supabase.auth.getSession();
+  const userId = sessionData.session?.user.id;
+  if (!userId) return { error: null };
+
+  // Best-effort cleanup of cloud receipt & doc files under this trip folder
+  for (const bucket of ['receipts', 'trip-docs']) {
+    try {
+      const { data: files } = await supabase.storage
+        .from(bucket)
+        .list(tripId, { limit: 100 });
+      if (files && files.length > 0) {
+        const paths = files.map((f) => `${tripId}/${f.name}`);
+        await supabase.storage.from(bucket).remove(paths);
+      }
+    } catch {
+      // Ignore storage cleanup failure so DB deletion still succeeds
+    }
+  }
+
+  const { error } = await supabase
+    .from('trip_snapshots')
+    .delete()
+    .eq('id', tripId)
+    .eq('owner_id', userId);
+
+  if (error) return { error: error.message };
+  return { error: null };
+}
+
+/**
+ * Permanently deletes the signed-in user's account, profile photo, hosted trips,
+ * and memberships via the JWT-verified `delete-account` Edge Function.
+ */
+export async function deleteAccountCloud(): Promise<{ error: string | null }> {
+  if (!supabase) {
+    return { error: 'Cloud backend is not configured.' };
+  }
+  const { data: sessionData } = await supabase.auth.getSession();
+  if (!sessionData.session) {
+    return { error: 'Please sign in first.' };
+  }
+
+  const { data, error } = await supabase.functions.invoke('delete-account', {
+    method: 'POST',
+  });
+
+  if (error) {
+    return { error: error.message || 'Could not delete account.' };
+  }
+  const payload = data as { deleted?: boolean; error?: string } | null;
+  if (payload?.error) {
+    return { error: payload.error };
+  }
+  return { error: null };
 }
 
 const signedUrlCache = new Map<string, { url: string; expiresAt: number }>();
