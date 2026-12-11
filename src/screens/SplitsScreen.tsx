@@ -153,6 +153,25 @@ export const SplitsScreen: React.FC = () => {
       : activeTrip.expenses.filter((e) => e.category === categoryFilter);
   }, [activeTrip, categoryFilter]);
 
+  // Computed exact & itemized sums for live form feedback (must stay above early return!)
+  const exactTotalEntered = useMemo(() => {
+    return roundCents(
+      Object.values(exactDraft).reduce((sum, txt) => {
+        const n = parseFloat(txt);
+        return sum + (Number.isFinite(n) && n > 0 ? n : 0);
+      }, 0)
+    );
+  }, [exactDraft]);
+
+  const itemizedSubtotal = useMemo(() => {
+    return roundCents(
+      draftItems.reduce((sum, it) => {
+        const n = parseFloat(it.amountText);
+        return sum + (Number.isFinite(n) && n > 0 ? n : 0);
+      }, 0)
+    );
+  }, [draftItems]);
+
   if (!activeTrip) {
     return (
       <View style={[styles.screen, styles.noTripContainer]}>
@@ -344,25 +363,6 @@ export const SplitsScreen: React.FC = () => {
       splitBetweenIds: splitBetweenIds.length > 0 ? splitBetweenIds : exp.splitBetweenIds,
     });
   };
-
-  // Computed exact & itemized sums for live form feedback
-  const exactTotalEntered = useMemo(() => {
-    return roundCents(
-      Object.values(exactDraft).reduce((sum, txt) => {
-        const n = parseFloat(txt);
-        return sum + (Number.isFinite(n) && n > 0 ? n : 0);
-      }, 0)
-    );
-  }, [exactDraft]);
-
-  const itemizedSubtotal = useMemo(() => {
-    return roundCents(
-      draftItems.reduce((sum, it) => {
-        const n = parseFloat(it.amountText);
-        return sum + (Number.isFinite(n) && n > 0 ? n : 0);
-      }, 0)
-    );
-  }, [draftItems]);
 
   const handleSaveExpense = () => {
     if (!titleInput.trim()) return;

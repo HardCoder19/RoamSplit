@@ -114,12 +114,22 @@ const RoamSplitShell: React.FC = () => {
     setActiveTab(tab);
   };
 
+  const requireSignIn = cloudStatus.configured && !cloudStatus.authenticated;
+
   // Directional soft cross-slide + fade when switching tabs (preserves visited tab state)
   useEffect(() => {
+    if (requireSignIn) return;
     setVisitedTabs((prev) => (prev[activeTab] ? prev : { ...prev, [activeTab]: true }));
 
     const prevTab = prevTabRef.current;
-    if (prevTab === activeTab) return;
+    if (prevTab === activeTab) {
+      // Ensure current active pane is always visible & centered (never stuck at opacity 0)
+      paneOpacity[activeTab].stopAnimation();
+      paneTranslateX[activeTab].stopAnimation();
+      paneOpacity[activeTab].setValue(1);
+      paneTranslateX[activeTab].setValue(0);
+      return;
+    }
     prevTabRef.current = activeTab;
 
     const direction = TAB_INDEX[activeTab] > TAB_INDEX[prevTab] ? 1 : -1;
@@ -161,7 +171,7 @@ const RoamSplitShell: React.FC = () => {
         useNativeDriver: USE_NATIVE_DRIVER,
       }),
     ]).start();
-  }, [activeTab, paneOpacity, paneTranslateX]);
+  }, [activeTab, requireSignIn, paneOpacity, paneTranslateX]);
 
   // Sliding top hairline indicator across the bottom tab bar
   useEffect(() => {
@@ -225,14 +235,29 @@ const RoamSplitShell: React.FC = () => {
     };
   }, []);
 
-  const requireSignIn = cloudStatus.configured && !cloudStatus.authenticated;
-
   useEffect(() => {
     if (requireSignIn) {
       indicatorInitializedRef.current = false;
+      setTabBarWidth(0);
       setVisitedTabs({ journey: true, splits: false, ai: false, crew: false });
+      TABS.forEach((t) => {
+        paneOpacity[t.key].stopAnimation();
+        paneTranslateX[t.key].stopAnimation();
+        paneOpacity[t.key].setValue(t.key === 'journey' ? 1 : 0);
+        paneTranslateX[t.key].setValue(0);
+      });
+      prevTabRef.current = 'journey';
+    } else {
+      TABS.forEach((t) => {
+        paneOpacity[t.key].stopAnimation();
+        paneTranslateX[t.key].stopAnimation();
+        paneOpacity[t.key].setValue(t.key === activeTab ? 1 : 0);
+        paneTranslateX[t.key].setValue(0);
+      });
+      prevTabRef.current = activeTab;
+      setVisitedTabs((prev) => (prev[activeTab] ? prev : { ...prev, [activeTab]: true }));
     }
-  }, [requireSignIn]);
+  }, [requireSignIn, paneOpacity, paneTranslateX]);
 
   if (!isHydrated) {
     return (
@@ -354,12 +379,52 @@ const RoamSplitShell: React.FC = () => {
   );
 };
 
+interface ErrorBoundaryState {
+  errorMessage: string | null;
+}
+
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  ErrorBoundaryState
+> {
+  state: ErrorBoundaryState = { errorMessage: null };
+
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return {
+      errorMessage:
+        error instanceof Error ? error.message : 'Something unexpected went wrong.',
+    };
+  }
+
+  render() {
+    if (this.state.errorMessage) {
+      return (
+        <View style={styles.errorBoundary}>
+          <BrandLogo size={54} />
+          <Text style={styles.errorTitle}>RoamSplit hit a snag</Text>
+          <Text style={styles.errorSub}>{this.state.errorMessage}</Text>
+          <TouchableOpacity
+            style={styles.errorRetryBtn}
+            onPress={() => this.setState({ errorMessage: null })}
+            activeOpacity={0.8}
+          >
+            <Text style={styles.errorRetryText}>Try again</Text>
+          </TouchableOpacity>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   return (
     <SafeAreaProvider>
-      <AppProvider>
-        <RoamSplitShell />
-      </AppProvider>
+      <AppErrorBoundary>
+        <AppProvider>
+          <RoamSplitShell />
+        </AppProvider>
+      </AppErrorBoundary>
     </SafeAreaProvider>
   );
 }
@@ -457,5 +522,37 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '500',
     color: COLORS.inkSecondary,
+  },
+  errorBoundary: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: COLORS.bg,
+    paddingHorizontal: 28,
+    gap: 10,
+  },
+  errorTitle: {
+    fontSize: 19,
+    fontWeight: '700',
+    color: COLORS.ink,
+    marginTop: 6,
+  },
+  errorSub: {
+    fontSize: 13,
+    color: COLORS.inkSecondary,
+    textAlign: 'center',
+    lineHeight: 19,
+  },
+  errorRetryBtn: {
+    marginTop: 8,
+    backgroundColor: COLORS.primary,
+    paddingHorizontal: 20,
+    paddingVertical: 11,
+    borderRadius: 11,
+  },
+  errorRetryText: {
+    color: COLORS.onPrimary,
+    fontSize: 14,
+    fontWeight: '600',
   },
 });
