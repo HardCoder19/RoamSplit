@@ -59,6 +59,7 @@ interface WebhookBody {
   actorUserId?: string | null;
   events?: ExpenseEvent[];
   testToEmail?: string;
+  testToSelf?: boolean;
 }
 
 function escapeHtml(raw: string): string {
@@ -420,8 +421,10 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const gmailUser = Deno.env.get('GMAIL_USER')?.trim();
-    const gmailAppPassword = Deno.env.get('GMAIL_APP_PASSWORD')?.replace(/\s+/g, '');
+    const gmailUser = (Deno.env.get('GMAIL_USER') || Deno.env.get('gmail_user'))?.trim();
+    const gmailAppPassword = (
+      Deno.env.get('GMAIL_APP_PASSWORD') || Deno.env.get('gmail_app_password')
+    )?.replace(/\s+/g, '');
     if (!gmailUser || !gmailAppPassword) {
       console.warn(
         JSON.stringify({
@@ -450,10 +453,11 @@ Deno.serve(async (req: Request) => {
     });
 
     // Optional smoke-test hook for verifying Gmail SMTP credentials
-    if (body.testToEmail) {
+    const smokeTarget = body.testToEmail || (body.testToSelf ? gmailUser : undefined);
+    if (smokeTarget) {
       await transporter.sendMail({
         from: `RoamSplit <${gmailUser}>`,
-        to: body.testToEmail,
+        to: smokeTarget,
         subject: 'RoamSplit email notifications are live!',
         text: 'Your RoamSplit split email notifications are configured and working.',
         html: `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:20px;background:#FBF8F3;color:#171614;">
@@ -463,7 +467,7 @@ Deno.serve(async (req: Request) => {
           </div>
         </div>`,
       });
-      return new Response(JSON.stringify({ ok: true, testSentTo: body.testToEmail }), {
+      return new Response(JSON.stringify({ ok: true, testSentTo: smokeTarget }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
