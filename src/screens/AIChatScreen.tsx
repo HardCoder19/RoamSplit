@@ -93,6 +93,9 @@ export const AIChatScreen: React.FC = () => {
   const [reviewExactDraft, setReviewExactDraft] = useState<Record<string, string>>({});
   const [reviewItems, setReviewItems] = useState<ReviewDraftItem[]>([]);
   const [reviewNotes, setReviewNotes] = useState('');
+  const [addedStopIndicesByMsg, setAddedStopIndicesByMsg] = useState<
+    Record<string, number[]>
+  >({});
   const containerRef = useRef<React.ComponentRef<typeof View>>(null);
   const keyboardTopYRef = useRef<number>(0);
   const keyboardHeightRef = useRef<number>(0);
@@ -632,6 +635,66 @@ export const AIChatScreen: React.FC = () => {
     setReviewContext(null);
   };
 
+  const addSingleSuggestedStop = (
+    messageId: string,
+    proposal: ItineraryProposal,
+    stopIndex: number
+  ) => {
+    const chosen = proposal.stops[stopIndex];
+    if (!chosen) return;
+
+    const already = addedStopIndicesByMsg[messageId] ?? [];
+    if (already.includes(stopIndex)) return;
+
+    if (activeTrip) {
+      appendStops([chosen]);
+    } else {
+      createTrip({
+        name: proposal.tripName?.trim() || chosen.placeName || 'New Trip',
+        destinationSummary:
+          proposal.destinationSummary?.trim() || chosen.country || '1 stop',
+        stops: [chosen],
+      });
+    }
+
+    const nextAdded = [...already, stopIndex];
+    setAddedStopIndicesByMsg((prev) => ({
+      ...prev,
+      [messageId]: nextAdded,
+    }));
+
+    if (nextAdded.length >= proposal.stops.length) {
+      markProposalApplied(messageId);
+    }
+  };
+
+  const addRemainingSuggestedStops = (
+    messageId: string,
+    proposal: ItineraryProposal
+  ) => {
+    const already = new Set(addedStopIndicesByMsg[messageId] ?? []);
+    const remainingStops = proposal.stops.filter((_, idx) => !already.has(idx));
+    if (remainingStops.length === 0) {
+      setActiveTab('journey');
+      return;
+    }
+
+    if (activeTrip) {
+      const firstNewIndex = activeTrip.stops.length;
+      appendStops(remainingStops);
+      setAddedStopIndicesByMsg((prev) => ({
+        ...prev,
+        [messageId]: proposal.stops.map((_, idx) => idx),
+      }));
+      markProposalApplied(messageId);
+      setFocusedStopIndex(firstNewIndex);
+      setActiveTab('journey');
+      return;
+    }
+
+    applyItineraryProposal(messageId, { ...proposal, stops: remainingStops }, 'new');
+  };
+
   const applyItineraryProposal = (
     messageId: string,
     proposal: ItineraryProposal,
@@ -955,142 +1018,235 @@ export const AIChatScreen: React.FC = () => {
                     {/* Itinerary Action Card */}
                     {msg.proposal &&
                     (msg.proposal.kind === 'replace_itinerary' ||
-                      msg.proposal.kind === 'append_stops') ? (
-                      <View style={styles.proposalCard}>
-                        <View style={styles.proposalHeader}>
-                          <Text style={styles.proposalCategory}>
-                            {msg.proposal.kind === 'append_stops'
-                              ? 'Suggested stops'
-                              : 'Itinerary draft'}
-                          </Text>
-                          <Text style={styles.proposalCount}>
-                            {msg.proposal.stops.length}{' '}
-                            {msg.proposal.stops.length === 1 ? 'stop' : 'stops'}
-                          </Text>
-                        </View>
-                        <Text style={styles.proposalTitle}>
-                          {msg.proposal.kind === 'append_stops' && activeTrip
-                            ? `Add to ${activeTrip.name}`
-                            : msg.proposal.tripName || draftTrip.name}
-                        </Text>
+                      msg.proposal.kind === 'append_stops') ? (() => {
+                      const itinProposal = msg.proposal as ItineraryProposal;
+                      const isSuggestions = itinProposal.kind === 'append_stops';
+                      const addedIndices = addedStopIndicesByMsg[msg.id] ?? [];
+                      const allSuggestionsAdded =
+                        Boolean(itinProposal.applied) ||
+                        (isSuggestions &&
+                          itinProposal.stops.length > 0 &&
+                          addedIndices.length >= itinProposal.stops.length);
+                      const remainingCount = Math.max(
+                        0,
+                        itinProposal.stops.length - addedIndices.length
+                      );
 
-                        <View style={styles.stopPreviewList}>
-                          {msg.proposal.stops.slice(0, 5).map((st, idx) => (
-                            <Text
-                              key={idx}
-                              style={styles.stopPreviewLine}
-                              numberOfLines={1}
-                            >
-                              Day {st.day} · {st.placeName} — {st.title}
+                      return (
+                        <View style={styles.proposalCard}>
+                          <View style={styles.proposalHeader}>
+                            <Text style={styles.proposalCategory}>
+                              {isSuggestions ? 'Suggested options' : 'Itinerary draft'}
                             </Text>
-                          ))}
-                        </View>
+                            <Text style={styles.proposalCount}>
+                              {itinProposal.stops.length}{' '}
+                              {itinProposal.stops.length === 1 ? 'option' : 'options'}
+                            </Text>
+                          </View>
+                          <Text style={styles.proposalTitle}>
+                            {isSuggestions && activeTrip
+                              ? `Pick spots for ${activeTrip.name}`
+                              : itinProposal.tripName || draftTrip.name}
+                          </Text>
 
-                        {msg.proposal.applied ? (
-                          <TouchableOpacity
-                            style={styles.appliedBtn}
-                            onPress={() => setActiveTab('journey')}
-                          >
-                            <Ionicons name="checkmark" size={15} color={COLORS.ink} />
-                            <Text
-                              style={[styles.appliedBtnText, { color: COLORS.ink }]}
+                          {isSuggestions ? (
+                            <View style={styles.optionCardsList}>
+                              {itinProposal.stops.map((st, idx) => {
+                                const isAdded =
+                                  Boolean(itinProposal.applied) ||
+                                  addedIndices.includes(idx);
+                                return (
+                                  <View
+                                    key={idx}
+                                    style={[
+                                      styles.optionCard,
+                                      isAdded && styles.optionCardAdded,
+                                    ]}
+                                  >
+                                    <View style={styles.optionCardTop}>
+                                      <View style={{ flex: 1, minWidth: 0 }}>
+                                        <Text
+                                          style={styles.optionCardTitle}
+                                          numberOfLines={2}
+                                        >
+                                          {st.title}
+                                        </Text>
+                                        <Text
+                                          style={styles.optionCardMeta}
+                                          numberOfLines={1}
+                                        >
+                                          Day {st.day} · {st.placeName}
+                                          {st.estimatedCost && st.estimatedCost > 0
+                                            ? ` · ~${formatMoney(
+                                                st.estimatedCost,
+                                                draftTrip.currency
+                                              )}`
+                                            : ''}
+                                        </Text>
+                                      </View>
+                                      <TouchableOpacity
+                                        style={[
+                                          styles.optionAddBtn,
+                                          isAdded && styles.optionAddBtnDone,
+                                        ]}
+                                        disabled={isAdded}
+                                        activeOpacity={0.75}
+                                        onPress={() =>
+                                          addSingleSuggestedStop(
+                                            msg.id,
+                                            itinProposal,
+                                            idx
+                                          )
+                                        }
+                                      >
+                                        {isAdded ? (
+                                          <>
+                                            <Ionicons
+                                              name="checkmark"
+                                              size={13}
+                                              color={COLORS.success}
+                                            />
+                                            <Text style={styles.optionAddBtnDoneText}>
+                                              Added
+                                            </Text>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Ionicons
+                                              name="add"
+                                              size={14}
+                                              color={COLORS.onPrimary}
+                                            />
+                                            <Text style={styles.optionAddBtnText}>
+                                              Add
+                                            </Text>
+                                          </>
+                                        )}
+                                      </TouchableOpacity>
+                                    </View>
+                                    {st.notes ? (
+                                      <Text style={styles.optionCardNotes}>
+                                        {st.notes}
+                                      </Text>
+                                    ) : null}
+                                  </View>
+                                );
+                              })}
+                            </View>
+                          ) : (
+                            <View style={styles.stopPreviewList}>
+                              {itinProposal.stops.slice(0, 5).map((st, idx) => (
+                                <Text
+                                  key={idx}
+                                  style={styles.stopPreviewLine}
+                                  numberOfLines={1}
+                                >
+                                  Day {st.day} · {st.placeName} — {st.title}
+                                </Text>
+                              ))}
+                            </View>
+                          )}
+
+                          {allSuggestionsAdded ? (
+                            <TouchableOpacity
+                              style={styles.appliedBtn}
+                              onPress={() => setActiveTab('journey')}
                             >
-                              {msg.proposal.kind === 'append_stops'
-                                ? 'Added · Open trip'
-                                : 'Applied · Open trip'}
-                            </Text>
-                          </TouchableOpacity>
-                        ) : msg.proposal.kind === 'append_stops' && activeTrip ? (
-                          <TouchableOpacity
-                            style={styles.applyBtn}
-                            onPress={() =>
-                              applyItineraryProposal(
-                                msg.id,
-                                msg.proposal as ItineraryProposal,
-                                'append'
-                              )
-                            }
-                          >
-                            <Text style={styles.applyBtnText}>
-                              Add to {activeTrip.name}
-                            </Text>
-                          </TouchableOpacity>
-                        ) : !activeTrip ? (
-                          <TouchableOpacity
-                            style={styles.applyBtn}
-                            onPress={() =>
-                              applyItineraryProposal(
-                                msg.id,
-                                msg.proposal as ItineraryProposal,
-                                'new'
-                              )
-                            }
-                          >
-                            <Text style={styles.applyBtnText}>Create trip & apply</Text>
-                          </TouchableOpacity>
-                        ) : activeTrip.stops.length > 0 ? (
-                          <View style={styles.proposalActionStack}>
+                              <Ionicons name="checkmark" size={15} color={COLORS.ink} />
+                              <Text
+                                style={[styles.appliedBtnText, { color: COLORS.ink }]}
+                              >
+                                {isSuggestions
+                                  ? 'Added · Open trip'
+                                  : 'Applied · Open trip'}
+                              </Text>
+                            </TouchableOpacity>
+                          ) : isSuggestions ? (
+                            <View style={styles.proposalActionStack}>
+                              {addedIndices.length > 0 ? (
+                                <TouchableOpacity
+                                  style={styles.applyBtn}
+                                  onPress={() => setActiveTab('journey')}
+                                >
+                                  <Text style={styles.applyBtnText}>
+                                    Open trip ({addedIndices.length} added)
+                                  </Text>
+                                </TouchableOpacity>
+                              ) : null}
+                              {remainingCount > 1 ? (
+                                <TouchableOpacity
+                                  style={styles.replaceSubtleBtn}
+                                  onPress={() =>
+                                    addRemainingSuggestedStops(msg.id, itinProposal)
+                                  }
+                                >
+                                  <Text style={styles.replaceSubtleText}>
+                                    {addedIndices.length > 0
+                                      ? `Add remaining ${remainingCount} options`
+                                      : activeTrip
+                                        ? `Add all ${itinProposal.stops.length} to ${activeTrip.name}`
+                                        : `Create trip with all ${itinProposal.stops.length}`}
+                                  </Text>
+                                </TouchableOpacity>
+                              ) : null}
+                            </View>
+                          ) : !activeTrip ? (
                             <TouchableOpacity
                               style={styles.applyBtn}
                               onPress={() =>
-                                applyItineraryProposal(
-                                  msg.id,
-                                  msg.proposal as ItineraryProposal,
-                                  'new'
-                                )
+                                applyItineraryProposal(msg.id, itinProposal, 'new')
                               }
                             >
-                              <Text style={styles.applyBtnText}>Save as new trip</Text>
+                              <Text style={styles.applyBtnText}>Create trip & apply</Text>
                             </TouchableOpacity>
-                            <TouchableOpacity
-                              style={styles.replaceSubtleBtn}
-                              onPress={() =>
-                                applyItineraryProposal(
-                                  msg.id,
-                                  msg.proposal as ItineraryProposal,
-                                  'replace'
-                                )
-                              }
-                            >
-                              <Text style={styles.replaceSubtleText} numberOfLines={1}>
-                                Replace {activeTrip.name} instead
-                              </Text>
-                            </TouchableOpacity>
-                          </View>
-                        ) : (
-                          <View style={styles.proposalActionStack}>
-                            <TouchableOpacity
-                              style={styles.applyBtn}
-                              onPress={() =>
-                                applyItineraryProposal(
-                                  msg.id,
-                                  msg.proposal as ItineraryProposal,
-                                  'replace'
-                                )
-                              }
-                            >
-                              <Text style={styles.applyBtnText}>
-                                Apply to {activeTrip.name}
-                              </Text>
-                            </TouchableOpacity>
-                            <TouchableOpacity
-                              style={styles.replaceSubtleBtn}
-                              onPress={() =>
-                                applyItineraryProposal(
-                                  msg.id,
-                                  msg.proposal as ItineraryProposal,
-                                  'new'
-                                )
-                              }
-                            >
-                              <Text style={styles.replaceSubtleText}>
-                                Save as separate new trip
-                              </Text>
-                            </TouchableOpacity>
-                          </View>
-                        )}
-                      </View>
-                    ) : null}
+                          ) : activeTrip.stops.length > 0 ? (
+                            <View style={styles.proposalActionStack}>
+                              <TouchableOpacity
+                                style={styles.applyBtn}
+                                onPress={() =>
+                                  applyItineraryProposal(msg.id, itinProposal, 'new')
+                                }
+                              >
+                                <Text style={styles.applyBtnText}>Save as new trip</Text>
+                              </TouchableOpacity>
+                              <TouchableOpacity
+                                style={styles.replaceSubtleBtn}
+                                onPress={() =>
+                                  applyItineraryProposal(msg.id, itinProposal, 'replace')
+                                }
+                              >
+                                <Text style={styles.replaceSubtleText} numberOfLines={1}>
+                                  Replace {activeTrip.name} instead
+                                </Text>
+                              </TouchableOpacity>
+                            </View>
+                          ) : (
+                            <View style={styles.proposalActionStack}>
+                              <TouchableOpacity
+                                style={styles.applyBtn}
+                                onPress={() =>
+                                  applyItineraryProposal(msg.id, itinProposal, 'replace')
+                                }
+                              >
+                                <Text style={styles.applyBtnText}>
+                                  Apply to {activeTrip.name}
+                                </Text>
+                              </TouchableOpacity>
+                              <TouchableOpacity
+                                style={styles.replaceSubtleBtn}
+                                onPress={() =>
+                                  applyItineraryProposal(msg.id, itinProposal, 'new')
+                                }
+                              >
+                                <Text style={styles.replaceSubtleText}>
+                                  Save as separate new trip
+                                </Text>
+                              </TouchableOpacity>
+                            </View>
+                          )}
+                        </View>
+                      );
+                    })() : null}
                   </View>
                 </View>
               );
@@ -2103,5 +2259,66 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.primary,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  optionCardsList: {
+    gap: 8,
+  },
+  optionCard: {
+    backgroundColor: COLORS.bg,
+    borderRadius: 12,
+    padding: 10,
+    gap: 5,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  optionCardAdded: {
+    borderColor: COLORS.success,
+    backgroundColor: COLORS.successSoft,
+  },
+  optionCardTop: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  optionCardTitle: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: COLORS.ink,
+    lineHeight: 18,
+  },
+  optionCardMeta: {
+    fontSize: 11.5,
+    color: COLORS.inkMuted,
+    marginTop: 1,
+  },
+  optionCardNotes: {
+    fontSize: 12.5,
+    color: COLORS.inkSecondary,
+    lineHeight: 17,
+  },
+  optionAddBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: COLORS.primary,
+  },
+  optionAddBtnDone: {
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.success,
+  },
+  optionAddBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.onPrimary,
+  },
+  optionAddBtnDoneText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.success,
   },
 });

@@ -115,7 +115,7 @@ ALWAYS respond with a single valid JSON object matching this exact structure (no
           "theme": "beach" | "mountain" | "city" | "culture" | "food" | "flight" | "nature" | "nightlife" | "roadtrip" | "snow",
           "transportFromPrev": "flight" | "train" | "car" | "ferry" | "walk",
           "timeLabel": "9:30 AM (exact time or range from doc/prompt if mentioned, e.g. '10:00 AM', '2:30 PM - 4:00 PM', '19:00', or '' if no time is mentioned — NEVER put 'Day 1' here)",
-          "notes": "1-sentence practical description",
+          "notes": "1-sentence practical reason why this place is a great option (standout dish, vibe, dietary fit, or location)",
           "highlights": ["Highlight 1", "Highlight 2"],
           "estimatedCost": 25,
           "lat": 35.6595,
@@ -127,7 +127,7 @@ ALWAYS respond with a single valid JSON object matching this exact structure (no
 
 - CRITICAL RULES:
 - MULTI-TURN CONVERSATION MEMORY: Always pay close attention to earlier messages in this conversation. When the user sends a follow-up like "give me more options", "any cheaper ones?", "what about near there?", or "add the second one", stay strictly on the exact same topic/cuisine/location/criteria from the previous turns and DO NOT repeat places you already suggested!
-- WHENEVER you recommend or suggest specific places, restaurants, cafes, bars, hotels, landmarks, or activities (e.g. "Suggest 2 ramen spots in Shibuya", "Where should we eat in Kyoto?", "Any cool hikes near Bali?"), ALWAYS return "action" with "kind": "append_stops" containing each recommended spot so the user can tap "Add to trip" directly! Match each stop's "day" to the matching day in the active trip if relevant.
+- WHENEVER you recommend or suggest specific places, restaurants, cafes, bars, hotels, landmarks, or activities (e.g. "Any good vegan burger spots?", "Where should we eat in Kyoto?", "Give me more options"), ALWAYS return "action" with "kind": "append_stops" containing **4 distinct, strong options** (unless the user explicitly asks for a different count like "suggest 2 spots"). For EVERY option, write a concise 1-sentence "notes" explaining specifically WHY it is a good option (e.g. standout menu item, dietary fit, vibe, price, or neighborhood convenience) so the user can pick which one(s) to add! Match each stop's "day" to the matching day in the active trip if relevant.
 - Use "kind": "replace_itinerary" ONLY when the user asks to plan/generate a brand-new multi-day trip or uploads a full itinerary document.
 - Use "action": null ONLY for pure greetings/small talk or questions that do not mention any places to visit or expenses to log.
 - CRITICAL FOR ITINERARY DOCUMENTS: Whenever an uploaded document or message mentions a time for an activity (e.g. "9:00 AM", "14:30", "2:00 PM - 4:00 PM", "Evening"), extract that exact time into "timeLabel" without repeating "Day X". If NO time is mentioned for an activity, set "timeLabel" to "" (empty string) so the user can add it manually.
