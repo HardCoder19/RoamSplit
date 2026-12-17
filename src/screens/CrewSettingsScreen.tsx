@@ -29,9 +29,9 @@ import {
 } from '../utils/spendParser';
 
 const MODEL_PRESETS = [
-  { id: 'gemini-3.5-flash-lite', label: 'Fast', sub: '3.5 Flash-Lite' },
-  { id: 'gemini-3.1-flash-lite', label: 'Ultra-Lite', sub: '3.1 Flash-Lite' },
   { id: 'gemini-4-hydrogen', label: 'Smart', sub: 'Gemini 4 Hydrogen' },
+  { id: 'gemini-4-neon', label: 'Frontier', sub: 'Gemini 4 Neon' },
+  { id: 'gemini-3.1-flash-lite', label: 'Fastest', sub: '3.1 Flash-Lite' },
 ];
 
 export const CrewSettingsScreen: React.FC = () => {
@@ -197,7 +197,7 @@ export const CrewSettingsScreen: React.FC = () => {
   const handleSaveAiConfig = () => {
     updateSettings({
       geminiApiKey: apiKeyDraft.trim(),
-      geminiModel: modelDraft.trim() || 'gemini-3.5-flash-lite',
+      geminiModel: modelDraft.trim() || 'gemini-4-hydrogen',
     });
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2000);

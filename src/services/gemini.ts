@@ -487,7 +487,7 @@ async function callGeminiLive(req: AssistantRequest): Promise<AssistantResult> {
     }
     const { data, error } = await supabase.functions.invoke('gemini-assistant', {
       body: {
-        model: settings.geminiModel || 'gemini-3.5-flash-lite',
+        model: settings.geminiModel || 'gemini-4-hydrogen',
         systemInstruction,
         parts,
         contents,
@@ -502,7 +502,7 @@ async function callGeminiLive(req: AssistantRequest): Promise<AssistantResult> {
     }
     rawText = data?.text ?? '';
   } else {
-    const model = settings.geminiModel || 'gemini-3.5-flash-lite';
+    const model = settings.geminiModel || 'gemini-4-hydrogen';
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent?key=${encodeURIComponent(settings.geminiApiKey)}`;

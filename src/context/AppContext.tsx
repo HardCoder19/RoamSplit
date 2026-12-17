@@ -60,7 +60,7 @@ const STORAGE_KEYS = {
 const DEFAULT_SETTINGS: AppSettings = {
   currentUserId: 'u-you',
   geminiApiKey: process.env.EXPO_PUBLIC_GEMINI_API_KEY?.trim() ?? '',
-  geminiModel: 'gemini-3.5-flash-lite',
+  geminiModel: 'gemini-4-hydrogen',
   useEdgeFunction: isSupabaseConfigured,
 };
 
@@ -466,8 +466,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...prev,
           useEdgeFunction: !prev.geminiApiKey.trim() ? true : prev.useEdgeFunction,
           geminiModel:
-            prev.geminiModel === 'gemini-3.8-flash'
-              ? 'gemini-3.5-flash-lite'
+            prev.geminiModel === 'gemini-3.8-flash' ||
+            prev.geminiModel === 'gemini-3.6-flash' ||
+            prev.geminiModel === 'gemini-3.5-flash-lite'
+              ? 'gemini-4-hydrogen'
               : prev.geminiModel,
         }));
         const syncedAvatar = await syncUserProfile(session.user).catch(() => null);

@@ -1,6 +1,7 @@
 // Supabase Edge Function: gemini-assistant
-// Adaptive thinking: uses `minimal` thinking for fast chat & restaurant/spot recommendations,
-// and `low` thinking for receipt/screenshot OCR and multi-day itinerary parsing.
+// Paid-tier adaptive routing powered by Gemini 4 Hydrogen (`gemini-4-hydrogen`):
+// - Chat & restaurant/place recommendations: `gemini-4-hydrogen` with `LOW` thinking (fast + smart)
+// - Receipt/bill OCR & multi-day itinerary parsing: `gemini-4-hydrogen` with `MEDIUM` thinking
 // Includes per-model timeouts and automatic failover across current Gemini models.
 
 import 'jsr:@supabase/functions-js/edge-runtime.d.ts';
@@ -11,16 +12,16 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 };
 
-const FAST_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+const PRIMARY_DEFAULT_MODEL = 'gemini-4-hydrogen';
 const CHAT_FALLBACK_MODELS = [
+  'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
-  'gemini-4-hydrogen',
 ];
 const COMPLEX_FALLBACK_MODELS = [
-  'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
+  'gemini-4-neon',
+  'gemini-3.5-flash-lite',
 ];
 
 const MODELS_SUPPORTING_MINIMAL = new Set([
@@ -46,19 +47,17 @@ interface ContentTurn {
 
 function normalizeModel(rawModel: unknown): string {
   if (typeof rawModel !== 'string' || !rawModel.trim()) {
-    return FAST_DEFAULT_MODEL;
+    return PRIMARY_DEFAULT_MODEL;
   }
   const trimmed = rawModel.trim();
-  // Redirect legacy or deprecated models to supported current models
-  if (/^gemini-(1\.|2\.|4-argon)/i.test(trimmed)) {
-    return 'gemini-4-hydrogen';
-  }
-  // Map older client preset defaults to our current fast/balanced lineup
-  if (trimmed === 'gemini-3.6-flash') {
-    return FAST_DEFAULT_MODEL;
-  }
-  if (trimmed === 'gemini-3.8-flash') {
-    return 'gemini-4-hydrogen';
+  // Redirect legacy/deprecated models and old free-tier defaults to Gemini 4 Hydrogen
+  if (
+    /^gemini-(1\.|2\.|4-argon)/i.test(trimmed) ||
+    trimmed === 'gemini-3.5-flash-lite' ||
+    trimmed === 'gemini-3.6-flash' ||
+    trimmed === 'gemini-3.8-flash'
+  ) {
+    return PRIMARY_DEFAULT_MODEL;
   }
   return trimmed;
 }
@@ -89,11 +88,15 @@ function classifyTask(parts: InputPart[]): TaskType {
 }
 
 function resolveThinkingLevel(model: string, taskType: TaskType): ThinkingLevel {
-  const desired = taskType === 'chat' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
-  if (desired === ThinkingLevel.MINIMAL && !MODELS_SUPPORTING_MINIMAL.has(model)) {
-    return ThinkingLevel.LOW;
+  if (taskType === 'chat') {
+    return MODELS_SUPPORTING_MINIMAL.has(model)
+      ? ThinkingLevel.MINIMAL
+      : ThinkingLevel.LOW;
   }
-  return desired;
+  // Receipt OCR & multi-day itinerary extraction benefit from deeper reasoning
+  return MODELS_SUPPORTING_MINIMAL.has(model)
+    ? ThinkingLevel.LOW
+    : ThinkingLevel.MEDIUM;
 }
 
 Deno.serve(async (req: Request) => {
@@ -116,7 +119,7 @@ Deno.serve(async (req: Request) => {
 
     const body = await req.json();
     const {
-      model = FAST_DEFAULT_MODEL,
+      model = PRIMARY_DEFAULT_MODEL,
       systemInstruction,
       parts,
       contents: rawContents,
@@ -155,7 +158,7 @@ Deno.serve(async (req: Request) => {
     const primaryModel = normalizeModel(model);
     const fallbacks = taskType === 'chat' ? CHAT_FALLBACK_MODELS : COMPLEX_FALLBACK_MODELS;
     const candidateModels = Array.from(new Set([primaryModel, ...fallbacks]));
-    const timeoutMs = taskType === 'chat' ? 14_000 : 24_000;
+    const timeoutMs = taskType === 'chat' ? 18_000 : 30_000;
 
     const ai = new GoogleGenAI({ apiKey });
     let lastError: unknown = null;
@@ -241,14 +244,17 @@ Deno.serve(async (req: Request) => {
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
     const isRateLimited = /429|RESOURCE_EXHAUSTED|quota/i.test(message);
+    const isBilling = /402|prepayment|billing|credits are depleted/i.test(message);
     return new Response(
       JSON.stringify({
-        error: isRateLimited
-          ? 'Gemini free-tier rate limit reached. Wait a few seconds and try again.'
-          : message,
+        error: isBilling
+          ? 'Gemini billing credits need attention in Google AI Studio (https://aistudio.google.com/projects).'
+          : isRateLimited
+            ? 'Gemini rate limit reached. Wait a few seconds and try again.'
+            : message,
       }),
       {
-        status: isRateLimited ? 429 : 500,
+        status: isBilling ? 402 : isRateLimited ? 429 : 500,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       }
     );
