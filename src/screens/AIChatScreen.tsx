@@ -17,6 +17,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import { Ionicons } from '@expo/vector-icons';
 import { useApp } from '../context/AppContext';
 import { AnimatedSheetModal } from '../components/AnimatedSheetModal';
+import { MemberSelectAvatar } from '../components/MemberSelectAvatar';
 import {
   ChatMessage,
   ExpenseLineItem,
@@ -1407,28 +1408,15 @@ export const AIChatScreen: React.FC = () => {
                       ) : null}
                     </View>
                     <View style={styles.reviewWrapRow}>
-                      {draftTrip.members.map((m) => {
-                        const on = it.assignedToIds.includes(m.id);
-                        return (
-                          <TouchableOpacity
-                            key={m.id}
-                            style={[
-                              styles.reviewAssigneePill,
-                              on && { backgroundColor: m.color, borderColor: m.color },
-                            ]}
-                            onPress={() => toggleReviewItemMember(it.id, m.id)}
-                          >
-                            <Text
-                              style={[
-                                styles.reviewAssigneeText,
-                                on && { color: COLORS.onPrimary },
-                              ]}
-                            >
-                              {m.name}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
+                      {draftTrip.members.map((m) => (
+                        <MemberSelectAvatar
+                          key={m.id}
+                          member={m}
+                          selected={it.assignedToIds.includes(m.id)}
+                          size={30}
+                          onPress={() => toggleReviewItemMember(it.id, m.id)}
+                        />
+                      ))}
                     </View>
                   </View>
                 ))}

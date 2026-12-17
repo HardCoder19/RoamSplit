@@ -15,6 +15,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useApp } from '../context/AppContext';
 import { AnimatedSheetModal } from '../components/AnimatedSheetModal';
 import { MemberAvatar } from '../components/MemberAvatar';
+import { MemberSelectAvatar } from '../components/MemberSelectAvatar';
 import { CATEGORY_META, COLORS } from '../theme/colors';
 import {
   calculateMemberBalances,
@@ -802,7 +803,7 @@ export const SplitsScreen: React.FC = () => {
                         {exp.items && exp.items.length > 0 ? (
                           <View style={styles.itemsList}>
                             <Text style={styles.miniCaption}>
-                              Tap initials to assign items
+                              Tap member photos to assign items
                             </Text>
                             {exp.items.map((item, itemIdx) => {
                               const assignees =
@@ -821,36 +822,21 @@ export const SplitsScreen: React.FC = () => {
                                     </Text>
                                   </View>
                                   <View style={styles.assigneeRow}>
-                                    {activeTrip.members.map((m) => {
-                                      const on = assignees.includes(m.id);
-                                      return (
-                                        <TouchableOpacity
-                                          key={m.id}
-                                          style={[
-                                            styles.miniAvatarBtn,
-                                            on
-                                              ? { backgroundColor: m.color }
-                                              : styles.miniAvatarOff,
-                                          ]}
-                                          onPress={() =>
-                                            handleToggleExistingItemAssignee(
-                                              exp,
-                                              itemIdx,
-                                              m.id
-                                            )
-                                          }
-                                        >
-                                          <Text
-                                            style={[
-                                              styles.miniAvatarText,
-                                              !on && { color: COLORS.inkMuted },
-                                            ]}
-                                          >
-                                            {m.name.slice(0, 1).toUpperCase()}
-                                          </Text>
-                                        </TouchableOpacity>
-                                      );
-                                    })}
+                                    {activeTrip.members.map((m) => (
+                                      <MemberSelectAvatar
+                                        key={m.id}
+                                        member={m}
+                                        selected={assignees.includes(m.id)}
+                                        size={28}
+                                        onPress={() =>
+                                          handleToggleExistingItemAssignee(
+                                            exp,
+                                            itemIdx,
+                                            m.id
+                                          )
+                                        }
+                                      />
+                                    ))}
                                   </View>
                                 </View>
                               );
@@ -1254,30 +1240,15 @@ export const SplitsScreen: React.FC = () => {
                         ) : null}
                       </View>
                       <View style={styles.assigneeRow}>
-                        {activeTrip.members.map((m) => {
-                          const on = it.assignedToIds.includes(m.id);
-                          return (
-                            <TouchableOpacity
-                              key={m.id}
-                              style={[
-                                styles.miniAvatarBtn,
-                                on
-                                  ? { backgroundColor: m.color }
-                                  : styles.miniAvatarOff,
-                              ]}
-                              onPress={() => toggleDraftItemMember(it.id, m.id)}
-                            >
-                              <Text
-                                style={[
-                                  styles.miniAvatarText,
-                                  !on && { color: COLORS.inkMuted },
-                                ]}
-                              >
-                                {m.name.slice(0, 1).toUpperCase()}
-                              </Text>
-                            </TouchableOpacity>
-                          );
-                        })}
+                        {activeTrip.members.map((m) => (
+                          <MemberSelectAvatar
+                            key={m.id}
+                            member={m}
+                            selected={it.assignedToIds.includes(m.id)}
+                            size={30}
+                            onPress={() => toggleDraftItemMember(it.id, m.id)}
+                          />
+                        ))}
                       </View>
                     </View>
                   ))}
