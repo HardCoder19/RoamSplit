@@ -3,6 +3,7 @@
 // is saved to public.trip_snapshots. Works automatically for both Android APK and Vercel web app.
 
 import 'jsr:@supabase/functions-js/edge-runtime.d.ts';
+import { Buffer } from 'node:buffer';
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import nodemailer from 'npm:nodemailer@6';
 
@@ -115,6 +116,23 @@ function getSplitTypeLabel(expense: Expense, participantCount: number): string {
     return `Custom split (${participantCount} ${participantCount === 1 ? 'person' : 'people'})`;
   }
   return `Equal (${participantCount} ${participantCount === 1 ? 'person' : 'people'})`;
+}
+
+function decodeDataImageUri(
+  uri: string
+): { bytes: Uint8Array; contentType: string; ext: string } | null {
+  const match = uri.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s);
+  if (!match) return null;
+  const contentType = match[1].toLowerCase();
+  const b64 = match[2].replace(/\s+/g, '');
+  try {
+    const buf = Buffer.from(b64, 'base64');
+    if (buf.length === 0 || buf.length > MAX_RECEIPT_BYTES) return null;
+    const ext = contentType.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg';
+    return { bytes: new Uint8Array(buf), contentType, ext };
+  } catch {
+    return null;
+  }
 }
 
 function guessImageContentType(path: string, blobType?: string): { contentType: string; ext: string } {
@@ -499,15 +517,49 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // If any newly added expense has a local receiptUri but receiptStoragePath hasn't landed yet,
-    // wait briefly so the app's background upload to the private receipts bucket finishes first.
-    const needsReceiptWait = (t: TripPayload): boolean =>
-      events.some((ev) => {
-        const exp = (t.expenses ?? []).find((e) => e.id === ev.expenseId);
-        return Boolean(exp?.receiptUri && !exp?.receiptStoragePath);
-      });
+    // Wait briefly only if an expense has a non-data local receiptUri (e.g. file:// on mobile)
+    // and neither receiptStoragePath nor a Storage object under receipts/<tripId>/<expenseId>.* exists yet.
+    const findStorageReceiptPath = async (expenseId: string): Promise<string | null> => {
+      const { data: files, error } = await supabaseAdmin.storage
+        .from('receipts')
+        .list(tripId, { search: expenseId, limit: 10 });
+      if (error || !files || files.length === 0) return null;
+      const match = files.find(
+        (f) => f.name === expenseId || f.name.startsWith(`${expenseId}.`)
+      );
+      return match ? `${tripId}/${match.name}` : null;
+    };
 
-    for (let attempt = 0; attempt < 6 && needsReceiptWait(trip); attempt++) {
+    const resolvedStoragePaths = new Map<string, string>();
+    const resolveReceiptPathsOnce = async (t: TripPayload): Promise<boolean> => {
+      let stillWaiting = false;
+      for (const ev of events) {
+        const exp = (t.expenses ?? []).find((e) => e.id === ev.expenseId);
+        if (!exp) continue;
+        if (exp.receiptStoragePath) {
+          resolvedStoragePaths.set(exp.id, exp.receiptStoragePath);
+          continue;
+        }
+        if (resolvedStoragePaths.has(exp.id)) continue;
+
+        // Check Storage directly first (often lands before trip_snapshots updates receiptStoragePath)
+        const directPath = await findStorageReceiptPath(exp.id);
+        if (directPath) {
+          resolvedStoragePaths.set(exp.id, directPath);
+          continue;
+        }
+
+        // If receiptUri is an inline data:image URI, we already have the image bytes — no wait needed
+        if (exp.receiptUri && !exp.receiptUri.startsWith('data:image/')) {
+          stillWaiting = true;
+        }
+      }
+      return stillWaiting;
+    };
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const waiting = await resolveReceiptPathsOnce(trip);
+      if (!waiting) break;
       await new Promise((resolve) => setTimeout(resolve, 1500));
       const refreshed = await fetchTrip();
       if (refreshed) trip = refreshed;
@@ -542,7 +594,14 @@ Deno.serve(async (req: Request) => {
       return null;
     };
 
-    const sentLog: Array<{ expenseId: string; memberId: string; role: string; to: string }> = [];
+    const sentLog: Array<{
+      expenseId: string;
+      memberId: string;
+      role: string;
+      to: string;
+      hasReceipt: boolean;
+      receiptBytes: number;
+    }> = [];
 
     for (const ev of events) {
       const expense = (trip.expenses ?? []).find((e) => e.id === ev.expenseId);
@@ -557,33 +616,32 @@ Deno.serve(async (req: Request) => {
       const creatorName = creatorMember?.name || payerMember?.name || 'Someone';
       const payerName = payerMember?.name || creatorName;
 
-      // Download receipt image once per expense if attached in Supabase Storage
+      // Download receipt image once per expense (Tier 1: Storage path, Tier 2: direct Storage scan, Tier 3: inline data:image URI)
       let receiptAttachment: {
         filename: string;
-        content: Uint8Array;
+        content: Buffer;
         contentType: string;
         cid: string;
       } | null = null;
 
-      if (expense.receiptStoragePath) {
+      const safeSlug = (expense.title || 'receipt')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 32);
+
+      const storagePath = expense.receiptStoragePath || resolvedStoragePaths.get(expense.id);
+      if (storagePath) {
         try {
           const { data: blob, error: dlErr } = await supabaseAdmin.storage
             .from('receipts')
-            .download(expense.receiptStoragePath);
+            .download(storagePath);
           if (!dlErr && blob && blob.size > 0 && blob.size <= MAX_RECEIPT_BYTES) {
             const bytes = new Uint8Array(await blob.arrayBuffer());
-            const { contentType, ext } = guessImageContentType(
-              expense.receiptStoragePath,
-              blob.type
-            );
-            const safeSlug = (expense.title || 'receipt')
-              .toLowerCase()
-              .replace(/[^a-z0-9]+/g, '-')
-              .replace(/^-|-$/g, '')
-              .slice(0, 32);
+            const { contentType, ext } = guessImageContentType(storagePath, blob.type);
             receiptAttachment = {
               filename: `${safeSlug || 'receipt'}.${ext}`,
-              content: bytes,
+              content: Buffer.from(bytes),
               contentType,
               cid: 'roamsplit-receipt',
             };
@@ -591,7 +649,7 @@ Deno.serve(async (req: Request) => {
             console.warn(
               JSON.stringify({
                 event: 'receipt_download_failed',
-                path: expense.receiptStoragePath,
+                path: storagePath,
                 error: dlErr.message,
               })
             );
@@ -600,10 +658,22 @@ Deno.serve(async (req: Request) => {
           console.warn(
             JSON.stringify({
               event: 'receipt_download_exception',
-              path: expense.receiptStoragePath,
+              path: storagePath,
               error: err instanceof Error ? err.message : String(err),
             })
           );
+        }
+      }
+
+      if (!receiptAttachment && expense.receiptUri?.startsWith('data:image/')) {
+        const decoded = decodeDataImageUri(expense.receiptUri);
+        if (decoded) {
+          receiptAttachment = {
+            filename: `${safeSlug || 'receipt'}.${decoded.ext}`,
+            content: Buffer.from(decoded.bytes),
+            contentType: decoded.contentType,
+            cid: 'roamsplit-receipt',
+          };
         }
       }
 
@@ -724,6 +794,8 @@ Deno.serve(async (req: Request) => {
             memberId: delivery.member.id,
             role: delivery.role,
             to: toEmail,
+            hasReceipt: Boolean(receiptAttachment),
+            receiptBytes: receiptAttachment?.content.length ?? 0,
           });
         } catch (sendErr) {
           // Roll back claim so a retry can succeed later
