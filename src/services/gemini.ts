@@ -11,6 +11,7 @@ import {
   Trip,
 } from '../types';
 import { LoadedAttachmentData } from '../utils/fileHelpers';
+import { computeCustomSharesFromItems, roundCents } from '../utils/settlements';
 import { supabase } from './supabase';
 
 const VALID_THEMES: DestinationTheme[] = [
@@ -93,7 +94,8 @@ ALWAYS respond with a single valid JSON object matching this exact structure (no
       "category": "food" | "stay" | "transport" | "activity" | "shopping" | "other",
       "paidById": "<exact member id from Friends list above>",
       "splitBetweenIds": ["<exact member ids>"],
-      "items": [{ "name": "Item name", "amount": 24.00 }],
+      "customShares": { "<exact member id>": 24.00 },
+      "items": [{ "name": "Item name", "amount": 24.00, "assignedToIds": ["<optional exact member ids if user specified who had this item>"] }],
       "notes": "Brief note such as tax/tip included"
     }
     2) Trip stops or itinerary from chat recommendations, additions, or uploaded trip documents:
@@ -126,7 +128,7 @@ CRITICAL RULES:
 - Use "kind": "replace_itinerary" ONLY when the user asks to plan/generate a brand-new multi-day trip or uploads a full itinerary document.
 - Use "action": null ONLY for pure greetings/small talk or questions that do not mention any places to visit or expenses to log.
 - CRITICAL FOR ITINERARY DOCUMENTS: Whenever an uploaded document or message mentions a time for an activity (e.g. "9:00 AM", "14:30", "2:00 PM - 4:00 PM", "Evening"), extract that exact time into "timeLabel" without repeating "Day X". If NO time is mentioned for an activity, set "timeLabel" to "" (empty string) so the user can add it manually.
-- For receipts/screenshots, read the GRAND TOTAL accurately (including tax/tip if shown), list individual items if visible, and default splitBetweenIds to all friends unless specific names are mentioned.
+- For receipts/screenshots, read the GRAND TOTAL accurately (including tax/tip/delivery if shown), list individual food/product items (do not double-count tax/tip/subtotal as items if grand total already includes them — tax/tip will scale proportionally), and default splitBetweenIds to all friends unless specific names are mentioned. If the user says who had specific items (e.g. "Manav had the ramen, David had the sushi"), set each item's "assignedToIds" to those exact member IDs! Only include "customShares" if the user explicitly specified unequal dollar shares per person.
 - Use exact member IDs from the Friends list. If someone says "I paid" or "me", use "${currentUserId}".`;
 }
 
@@ -249,18 +251,52 @@ function sanitizeProposal(
     const items = Array.isArray(rawAction.items)
       ? rawAction.items
           .filter((it) => it && typeof it === 'object')
-          .map((it: Record<string, unknown>) => ({
-            name: String(it.name || 'Item'),
-            amount: Number(it.amount) || 0,
-          }))
+          .map((it: Record<string, unknown>) => {
+            const rawAssigned = Array.isArray(it.assignedToIds)
+              ? it.assignedToIds
+                  .map((id) => resolveMemberId(String(id), trip.members, ''))
+                  .filter(Boolean)
+              : [];
+            const uniqueAssigned = Array.from(new Set(rawAssigned));
+            return {
+              name: String(it.name || 'Item'),
+              amount: roundCents(Number(it.amount) || 0),
+              ...(uniqueAssigned.length > 0 ? { assignedToIds: uniqueAssigned } : {}),
+            };
+          })
           .filter((it) => it.amount > 0)
       : undefined;
+
+    let customShares: Record<string, number> | undefined;
+    if (rawAction.customShares && typeof rawAction.customShares === 'object' && !Array.isArray(rawAction.customShares)) {
+      const parsedShares: Record<string, number> = {};
+      for (const [rawKey, rawVal] of Object.entries(rawAction.customShares as Record<string, unknown>)) {
+        const resolvedId = resolveMemberId(rawKey, trip.members, '');
+        const val = roundCents(Number(rawVal) || 0);
+        if (resolvedId && val > 0) {
+          parsedShares[resolvedId] = roundCents((parsedShares[resolvedId] ?? 0) + val);
+        }
+      }
+      if (Object.keys(parsedShares).length > 0) {
+        customShares = parsedShares;
+      }
+    }
+
+    const roundedAmount = roundCents(amount);
+    if (!customShares && items && items.some((it) => it.assignedToIds && it.assignedToIds.length > 0)) {
+      customShares = computeCustomSharesFromItems(items, roundedAmount, uniqueSplit);
+    }
+
+    const finalSplitBetween =
+      customShares && Object.keys(customShares).length > 0
+        ? Object.keys(customShares)
+        : uniqueSplit;
 
     const proposal: ExpenseProposal = {
       kind: 'add_expense',
       title: String(rawAction.title || rawAction.merchant || 'Shared Expense'),
       merchant: rawAction.merchant ? String(rawAction.merchant) : undefined,
-      amount: Math.round(amount * 100) / 100,
+      amount: roundedAmount,
       currency: String(rawAction.currency || trip.currency || 'USD').toUpperCase(),
       category: normalizeCategory(rawAction.category),
       paidById: resolveMemberId(
@@ -268,7 +304,8 @@ function sanitizeProposal(
         trip.members,
         currentUserId
       ),
-      splitBetweenIds: uniqueSplit,
+      splitBetweenIds: finalSplitBetween,
+      ...(customShares ? { customShares } : {}),
       items: items && items.length > 0 ? items : undefined,
       notes: rawAction.notes ? String(rawAction.notes) : undefined,
       receiptUri,

@@ -13,9 +13,6 @@ function mergeExpenseRecord(older: Expense, newer: Expense): Expense {
     // Preserve cloud receipt path / local URI if only one side uploaded it
     receiptStoragePath: newer.receiptStoragePath ?? older.receiptStoragePath,
     receiptUri: newer.receiptUri ?? older.receiptUri,
-    // Preserve itemized breakdown if the other side didn't touch it
-    items: newer.items ?? older.items,
-    customShares: newer.customShares ?? older.customShares,
   };
 }
 

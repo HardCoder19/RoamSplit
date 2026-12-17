@@ -63,6 +63,7 @@ export const SplitsScreen: React.FC = () => {
   const [categoryFilter, setCategoryFilter] = useState<ExpenseCategory | 'all'>('all');
   const [expandedExpenseId, setExpandedExpenseId] = useState<string | null>(null);
   const [addModalVisible, setAddModalVisible] = useState(false);
+  const [editingExpenseId, setEditingExpenseId] = useState<string | null>(null);
 
   // Add Expense form state
   const [titleInput, setTitleInput] = useState('');
@@ -193,6 +194,11 @@ export const SplitsScreen: React.FC = () => {
 
   const openAddModal = () => {
     const allIds = activeTrip.members.map((m) => m.id);
+    setEditingExpenseId(null);
+    setTitleInput('');
+    setAmountInput('');
+    setCategoryInput('food');
+    setNotesInput('');
     setPaidById(
       activeTrip.members.some((m) => m.id === settings.currentUserId)
         ? settings.currentUserId
@@ -204,6 +210,74 @@ export const SplitsScreen: React.FC = () => {
     setDraftItems([
       { id: 'it-1', name: '', amountText: '', assignedToIds: allIds },
     ]);
+    setDraftReceipt(null);
+    setAddModalVisible(true);
+  };
+
+  const openEditModal = (exp: Expense) => {
+    const allIds = activeTrip.members.map((m) => m.id);
+    const activeSplitIds =
+      exp.splitBetweenIds.length > 0 ? exp.splitBetweenIds : allIds;
+    const hasItems = Boolean(exp.items && exp.items.length > 0);
+    const hasCustom = Boolean(
+      exp.customShares && Object.keys(exp.customShares).length > 0
+    );
+
+    const mode: SplitMode = hasItems
+      ? 'itemized'
+      : hasCustom
+        ? 'exact'
+        : 'equal';
+
+    const exactSeed: Record<string, string> = {};
+    if (hasCustom && exp.customShares) {
+      for (const m of activeTrip.members) {
+        const val = exp.customShares[m.id];
+        if (val && val > 0) exactSeed[m.id] = val.toFixed(2);
+      }
+    } else if (activeSplitIds.length > 0) {
+      const base = roundCents(exp.amount / activeSplitIds.length);
+      let running = 0;
+      activeSplitIds.forEach((id, idx) => {
+        const v =
+          idx === activeSplitIds.length - 1
+            ? roundCents(exp.amount - running)
+            : base;
+        running = roundCents(running + v);
+        exactSeed[id] = v.toFixed(2);
+      });
+    }
+
+    const itemSeed: DraftLineItem[] =
+      hasItems && exp.items
+        ? exp.items.map((it, idx) => ({
+            id: `edit-it-${idx}-${Date.now().toString(36)}`,
+            name: it.name,
+            amountText: it.amount.toFixed(2),
+            assignedToIds:
+              it.assignedToIds && it.assignedToIds.length > 0
+                ? it.assignedToIds
+                : activeSplitIds,
+          }))
+        : [
+            {
+              id: `edit-it-0-${Date.now().toString(36)}`,
+              name: exp.title || '',
+              amountText: exp.amount > 0 ? exp.amount.toFixed(2) : '',
+              assignedToIds: activeSplitIds,
+            },
+          ];
+
+    setEditingExpenseId(exp.id);
+    setTitleInput(exp.title);
+    setAmountInput(exp.amount.toFixed(2));
+    setCategoryInput(exp.category);
+    setPaidById(exp.paidById);
+    setSplitIds(activeSplitIds);
+    setSplitMode(mode);
+    setExactDraft(exactSeed);
+    setDraftItems(itemSeed);
+    setNotesInput(exp.notes ?? '');
     setDraftReceipt(null);
     setAddModalVisible(true);
   };
@@ -423,30 +497,55 @@ export const SplitsScreen: React.FC = () => {
       if (!Number.isFinite(finalAmount) || finalAmount <= 0) return;
     }
 
-    addExpense(
-      {
-        title: titleInput.trim(),
-        amount: roundCents(finalAmount),
-        currency: activeTrip.currency,
-        category: categoryInput,
-        paidById,
-        splitBetweenIds: finalSplitIds,
-        customShares,
-        items: finalItems,
-        receiptUri: draftReceipt?.uri,
-        date: new Date().toISOString().slice(0, 10),
-        notes: notesInput.trim() || undefined,
-        source: 'manual',
-      },
-      draftReceipt
-        ? {
-            uri: draftReceipt.uri,
-            base64: draftReceipt.base64,
-            mimeType: draftReceipt.mimeType,
-          }
-        : undefined
-    );
+    if (editingExpenseId) {
+      updateExpense(
+        editingExpenseId,
+        {
+          title: titleInput.trim(),
+          amount: roundCents(finalAmount),
+          category: categoryInput,
+          paidById,
+          splitBetweenIds: finalSplitIds,
+          customShares: splitMode === 'equal' ? undefined : customShares,
+          items: splitMode === 'itemized' ? finalItems : undefined,
+          notes: notesInput.trim() || undefined,
+          ...(draftReceipt ? { receiptUri: draftReceipt.uri } : {}),
+        },
+        draftReceipt
+          ? {
+              uri: draftReceipt.uri,
+              base64: draftReceipt.base64,
+              mimeType: draftReceipt.mimeType,
+            }
+          : undefined
+      );
+    } else {
+      addExpense(
+        {
+          title: titleInput.trim(),
+          amount: roundCents(finalAmount),
+          currency: activeTrip.currency,
+          category: categoryInput,
+          paidById,
+          splitBetweenIds: finalSplitIds,
+          customShares,
+          items: finalItems,
+          receiptUri: draftReceipt?.uri,
+          date: new Date().toISOString().slice(0, 10),
+          notes: notesInput.trim() || undefined,
+          source: 'manual',
+        },
+        draftReceipt
+          ? {
+              uri: draftReceipt.uri,
+              base64: draftReceipt.base64,
+              mimeType: draftReceipt.mimeType,
+            }
+          : undefined
+      );
+    }
 
+    setEditingExpenseId(null);
     setTitleInput('');
     setAmountInput('');
     setNotesInput('');
@@ -790,6 +889,18 @@ export const SplitsScreen: React.FC = () => {
                           </Text>
 
                           <View style={styles.footerActions}>
+                            <TouchableOpacity
+                              style={styles.footerLinkBtn}
+                              onPress={() => openEditModal(exp)}
+                            >
+                              <Ionicons
+                                name="create-outline"
+                                size={14}
+                                color={COLORS.ink}
+                              />
+                              <Text style={styles.footerLinkText}>Edit</Text>
+                            </TouchableOpacity>
+
                             {hasReceipt ? (
                               <TouchableOpacity
                                 style={styles.footerLinkBtn}
@@ -933,17 +1044,22 @@ export const SplitsScreen: React.FC = () => {
         </View>
       )}
 
-      {/* Add Expense Modal (Equal / Exact / Itemized + Cloud Receipt Photo) */}
+      {/* Add / Edit Expense Modal (Equal / Exact / Itemized + Cloud Receipt Photo) */}
       <AnimatedSheetModal
         visible={addModalVisible}
-        onClose={() => setAddModalVisible(false)}
+        onClose={() => {
+          setEditingExpenseId(null);
+          setAddModalVisible(false);
+        }}
         sheetStyle={{ maxHeight: '88%' }}
       >
         <ScrollView
           showsVerticalScrollIndicator={false}
           contentContainerStyle={{ gap: 11 }}
         >
-              <Text style={styles.modalTitle}>Add Expense</Text>
+              <Text style={styles.modalTitle}>
+                {editingExpenseId ? 'Edit Expense' : 'Add Expense'}
+              </Text>
               <TextInput
                 style={styles.input}
                 placeholder="Description (e.g. Dinner at Single Fin)"
@@ -1231,7 +1347,10 @@ export const SplitsScreen: React.FC = () => {
               <View style={styles.modalActions}>
                 <TouchableOpacity
                   style={styles.modalCancelBtn}
-                  onPress={() => setAddModalVisible(false)}
+                  onPress={() => {
+                    setEditingExpenseId(null);
+                    setAddModalVisible(false);
+                  }}
                 >
                   <Text style={styles.modalCancelText}>Cancel</Text>
                 </TouchableOpacity>
@@ -1239,7 +1358,9 @@ export const SplitsScreen: React.FC = () => {
                   style={styles.modalSaveBtn}
                   onPress={handleSaveExpense}
                 >
-                  <Text style={styles.modalSaveText}>Save</Text>
+                  <Text style={styles.modalSaveText}>
+                    {editingExpenseId ? 'Save changes' : 'Save'}
+                  </Text>
                 </TouchableOpacity>
               </View>
             </ScrollView>

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -19,13 +19,18 @@ import { useApp } from '../context/AppContext';
 import { AnimatedSheetModal } from '../components/AnimatedSheetModal';
 import {
   ChatMessage,
+  ExpenseLineItem,
   ExpenseProposal,
   ItineraryProposal,
   Trip,
 } from '../types';
 import { DEFAULT_USER } from '../utils/seedData';
 import { CATEGORY_META, COLORS } from '../theme/colors';
-import { formatMoney } from '../utils/settlements';
+import {
+  computeCustomSharesFromItems,
+  formatMoney,
+  roundCents,
+} from '../utils/settlements';
 import { readAttachmentPayload } from '../utils/fileHelpers';
 import { pickOrCaptureReceiptImage } from '../utils/cameraPicker';
 import { runRoamSplitAssistant } from '../services/gemini';
@@ -36,6 +41,15 @@ interface StagedAttachment {
   uri: string;
   mimeType: string;
   base64?: string | null;
+}
+
+type ReviewSplitMode = 'equal' | 'exact' | 'itemized';
+
+interface ReviewDraftItem {
+  id: string;
+  name: string;
+  amountText: string;
+  assignedToIds: string[];
 }
 
 export const AIChatScreen: React.FC = () => {
@@ -64,6 +78,20 @@ export const AIChatScreen: React.FC = () => {
   const [showReceiptSourceModal, setShowReceiptSourceModal] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [keyboardInset, setKeyboardInset] = useState(0);
+
+  // Interactive Review & Split sheet state for expense proposals
+  const [reviewContext, setReviewContext] = useState<{
+    messageId: string;
+    proposal: ExpenseProposal;
+  } | null>(null);
+  const [reviewTitle, setReviewTitle] = useState('');
+  const [reviewAmount, setReviewAmount] = useState('');
+  const [reviewPaidById, setReviewPaidById] = useState('u-you');
+  const [reviewSplitMode, setReviewSplitMode] = useState<ReviewSplitMode>('equal');
+  const [reviewSplitIds, setReviewSplitIds] = useState<string[]>([]);
+  const [reviewExactDraft, setReviewExactDraft] = useState<Record<string, string>>({});
+  const [reviewItems, setReviewItems] = useState<ReviewDraftItem[]>([]);
+  const [reviewNotes, setReviewNotes] = useState('');
   const containerRef = useRef<React.ComponentRef<typeof View>>(null);
   const keyboardTopYRef = useRef<number>(0);
   const keyboardHeightRef = useRef<number>(0);
@@ -338,6 +366,270 @@ export const AIChatScreen: React.FC = () => {
     markProposalApplied(messageId);
   };
 
+  const openExpenseReview = (messageId: string, proposal: ExpenseProposal) => {
+    const members = draftTrip.members;
+    const allIds = members.map((m) => m.id);
+    const defaultSplitIds =
+      proposal.splitBetweenIds.length > 0 ? proposal.splitBetweenIds : allIds;
+    const hasItems = Boolean(proposal.items && proposal.items.length > 0);
+    const hasCustom = Boolean(
+      proposal.customShares && Object.keys(proposal.customShares).length > 0
+    );
+
+    const initialMode: ReviewSplitMode = hasItems
+      ? 'itemized'
+      : hasCustom
+        ? 'exact'
+        : 'equal';
+
+    const exactSeed: Record<string, string> = {};
+    if (hasCustom && proposal.customShares) {
+      for (const m of members) {
+        const val = proposal.customShares[m.id];
+        if (val && val > 0) exactSeed[m.id] = val.toFixed(2);
+      }
+    } else if (defaultSplitIds.length > 0) {
+      const base = roundCents(proposal.amount / defaultSplitIds.length);
+      let running = 0;
+      defaultSplitIds.forEach((id, idx) => {
+        const v =
+          idx === defaultSplitIds.length - 1
+            ? roundCents(proposal.amount - running)
+            : base;
+        running = roundCents(running + v);
+        exactSeed[id] = v.toFixed(2);
+      });
+    }
+
+    const itemSeed: ReviewDraftItem[] =
+      hasItems && proposal.items
+        ? proposal.items.map((it, idx) => ({
+            id: `rev-it-${idx}-${Date.now().toString(36)}`,
+            name: it.name,
+            amountText: it.amount.toFixed(2),
+            assignedToIds:
+              it.assignedToIds && it.assignedToIds.length > 0
+                ? it.assignedToIds
+                : defaultSplitIds,
+          }))
+        : [
+            {
+              id: `rev-it-0-${Date.now().toString(36)}`,
+              name: proposal.title || 'Item',
+              amountText: proposal.amount.toFixed(2),
+              assignedToIds: defaultSplitIds,
+            },
+          ];
+
+    setReviewTitle(proposal.title);
+    setReviewAmount(proposal.amount.toFixed(2));
+    setReviewPaidById(proposal.paidById);
+    setReviewSplitMode(initialMode);
+    setReviewSplitIds(defaultSplitIds);
+    setReviewExactDraft(exactSeed);
+    setReviewItems(itemSeed);
+    setReviewNotes(proposal.notes ?? '');
+    setReviewContext({ messageId, proposal });
+  };
+
+  const toggleReviewSplitMember = (memberId: string) => {
+    setReviewSplitIds((prev) => {
+      if (prev.includes(memberId)) {
+        return prev.length > 1 ? prev.filter((id) => id !== memberId) : prev;
+      }
+      return [...prev, memberId];
+    });
+  };
+
+  const toggleReviewItemMember = (itemId: string, memberId: string) => {
+    setReviewItems((prev) =>
+      prev.map((it) => {
+        if (it.id !== itemId) return it;
+        const exists = it.assignedToIds.includes(memberId);
+        const nextIds = exists
+          ? it.assignedToIds.length > 1
+            ? it.assignedToIds.filter((id) => id !== memberId)
+            : it.assignedToIds
+          : [...it.assignedToIds, memberId];
+        return { ...it, assignedToIds: nextIds };
+      })
+    );
+  };
+
+  const updateReviewItem = (
+    itemId: string,
+    patch: Partial<Pick<ReviewDraftItem, 'name' | 'amountText'>>
+  ) => {
+    setReviewItems((prev) =>
+      prev.map((it) => (it.id === itemId ? { ...it, ...patch } : it))
+    );
+  };
+
+  const addReviewItemRow = () => {
+    setReviewItems((prev) => [
+      ...prev,
+      {
+        id: `rev-it-${Date.now().toString(36)}`,
+        name: '',
+        amountText: '',
+        assignedToIds: draftTrip.members.map((m) => m.id),
+      },
+    ]);
+  };
+
+  const removeReviewItemRow = (itemId: string) => {
+    setReviewItems((prev) =>
+      prev.length > 1 ? prev.filter((it) => it.id !== itemId) : prev
+    );
+  };
+
+  const fillReviewExactEvenly = () => {
+    const total = parseFloat(reviewAmount);
+    if (!Number.isFinite(total) || total <= 0 || draftTrip.members.length === 0) return;
+    const base = roundCents(total / draftTrip.members.length);
+    const next: Record<string, string> = {};
+    let sum = 0;
+    draftTrip.members.forEach((m, idx) => {
+      const val = idx === draftTrip.members.length - 1 ? roundCents(total - sum) : base;
+      sum = roundCents(sum + val);
+      next[m.id] = val.toFixed(2);
+    });
+    setReviewExactDraft(next);
+  };
+
+  const reviewPreviewShares = useMemo<Record<string, number>>(() => {
+    if (!reviewContext) return {};
+    const members = draftTrip.members;
+    const allIds = members.map((m) => m.id);
+    const parsedTotal = parseFloat(reviewAmount);
+
+    if (reviewSplitMode === 'itemized') {
+      const validItems: ExpenseLineItem[] = reviewItems
+        .map((it) => ({
+          name: it.name.trim() || 'Item',
+          amount: roundCents(parseFloat(it.amountText) || 0),
+          assignedToIds: it.assignedToIds,
+        }))
+        .filter((it) => it.amount > 0);
+      if (validItems.length === 0) return {};
+      const itemsSum = roundCents(validItems.reduce((s, it) => s + it.amount, 0));
+      const grandTotal =
+        Number.isFinite(parsedTotal) && parsedTotal > 0 ? roundCents(parsedTotal) : itemsSum;
+      return computeCustomSharesFromItems(validItems, grandTotal, allIds);
+    }
+
+    if (reviewSplitMode === 'exact') {
+      const shares: Record<string, number> = {};
+      for (const m of members) {
+        const val = parseFloat(reviewExactDraft[m.id] ?? '');
+        if (Number.isFinite(val) && val > 0) {
+          shares[m.id] = roundCents(val);
+        }
+      }
+      return shares;
+    }
+
+    const total = Number.isFinite(parsedTotal) && parsedTotal > 0 ? parsedTotal : 0;
+    const activeIds = reviewSplitIds.length > 0 ? reviewSplitIds : allIds;
+    if (total <= 0 || activeIds.length === 0) return {};
+    const shares: Record<string, number> = {};
+    const base = roundCents(total / activeIds.length);
+    let running = 0;
+    activeIds.forEach((id, idx) => {
+      const v = idx === activeIds.length - 1 ? roundCents(total - running) : base;
+      running = roundCents(running + v);
+      shares[id] = v;
+    });
+    return shares;
+  }, [
+    reviewContext,
+    draftTrip.members,
+    reviewAmount,
+    reviewSplitMode,
+    reviewItems,
+    reviewExactDraft,
+    reviewSplitIds,
+  ]);
+
+  const confirmExpenseReview = () => {
+    if (!reviewContext) return;
+    const { messageId, proposal } = reviewContext;
+    const title = reviewTitle.trim() || proposal.title || 'Shared Expense';
+    let finalAmount = parseFloat(reviewAmount);
+    let customShares: Record<string, number> | undefined;
+    let finalItems: ExpenseLineItem[] | undefined;
+    let finalSplitIds = reviewSplitIds.length > 0
+      ? reviewSplitIds
+      : draftTrip.members.map((m) => m.id);
+
+    if (reviewSplitMode === 'exact') {
+      const shares: Record<string, number> = {};
+      for (const m of draftTrip.members) {
+        const val = parseFloat(reviewExactDraft[m.id] ?? '');
+        if (Number.isFinite(val) && val > 0) {
+          shares[m.id] = roundCents(val);
+        }
+      }
+      const shareSum = roundCents(Object.values(shares).reduce((a, b) => a + b, 0));
+      if (shareSum <= 0) {
+        Alert.alert('Enter amounts', 'Enter at least one member share greater than 0.');
+        return;
+      }
+      if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
+        finalAmount = shareSum;
+      }
+      if (Math.abs(shareSum - finalAmount) > 0.05) {
+        Alert.alert(
+          'Amounts do not match',
+          `Entered shares sum to ${formatMoney(shareSum, proposal.currency)}, but total is ${formatMoney(finalAmount, proposal.currency)}.`
+        );
+        return;
+      }
+      customShares = shares;
+      finalSplitIds = Object.keys(shares);
+    } else if (reviewSplitMode === 'itemized') {
+      const validItems: ExpenseLineItem[] = reviewItems
+        .map((it) => ({
+          name: it.name.trim() || 'Item',
+          amount: roundCents(parseFloat(it.amountText) || 0),
+          assignedToIds: it.assignedToIds,
+        }))
+        .filter((it) => it.amount > 0);
+      if (validItems.length === 0) {
+        Alert.alert('Add an item', 'Enter at least one item with a price greater than 0.');
+        return;
+      }
+      const itemsSum = roundCents(validItems.reduce((sum, it) => sum + it.amount, 0));
+      if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
+        finalAmount = itemsSum;
+      }
+      finalItems = validItems;
+      customShares = computeCustomSharesFromItems(
+        validItems,
+        roundCents(finalAmount),
+        draftTrip.members.map((m) => m.id)
+      );
+      finalSplitIds = Object.keys(customShares);
+    } else {
+      if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
+        Alert.alert('Enter amount', 'Enter a valid expense total.');
+        return;
+      }
+    }
+
+    applyExpenseProposal(messageId, {
+      ...proposal,
+      title,
+      amount: roundCents(finalAmount),
+      paidById: reviewPaidById,
+      splitBetweenIds: finalSplitIds,
+      customShares,
+      items: finalItems,
+      notes: reviewNotes.trim() || undefined,
+    });
+    setReviewContext(null);
+  };
+
   const applyItineraryProposal = (
     messageId: string,
     proposal: ItineraryProposal,
@@ -552,20 +844,42 @@ export const AIChatScreen: React.FC = () => {
                         <Text style={styles.proposalTitle}>{msg.proposal.title}</Text>
                         <Text style={styles.proposalSub}>
                           Paid by {memberById(msg.proposal.paidById)?.name} ·{' '}
-                          {msg.proposal.splitBetweenIds.length} ways (
-                          {formatMoney(
-                            msg.proposal.amount /
-                              Math.max(1, msg.proposal.splitBetweenIds.length),
-                            msg.proposal.currency
-                          )}
-                          /ea)
+                          {msg.proposal.customShares &&
+                          Object.keys(msg.proposal.customShares).length > 0
+                            ? 'Custom split ready'
+                            : `${msg.proposal.splitBetweenIds.length} ways (${formatMoney(
+                                msg.proposal.amount /
+                                  Math.max(1, msg.proposal.splitBetweenIds.length),
+                                msg.proposal.currency
+                              )}/ea)`}
                         </Text>
+
+                        {msg.proposal.customShares &&
+                        Object.keys(msg.proposal.customShares).length > 0 ? (
+                          <View style={styles.proposalSharesRow}>
+                            {Object.entries(msg.proposal.customShares).map(([mId, amt]) => (
+                              <View key={mId} style={styles.proposalSharePill}>
+                                <Text style={styles.proposalSharePillText}>
+                                  {memberById(mId)?.name}:{' '}
+                                  {formatMoney(
+                                    amt,
+                                    msg.proposal?.kind === 'add_expense'
+                                      ? msg.proposal.currency
+                                      : draftTrip.currency
+                                  )}
+                                </Text>
+                              </View>
+                            ))}
+                          </View>
+                        ) : null}
 
                         {msg.proposal.items && msg.proposal.items.length > 0 ? (
                           <View style={styles.proposalItems}>
-                            {msg.proposal.items.slice(0, 4).map((it, idx) => (
+                            {msg.proposal.items.slice(0, 5).map((it, idx) => (
                               <View key={idx} style={styles.proposalItemRow}>
-                                <Text style={styles.proposalItemName}>{it.name}</Text>
+                                <Text style={styles.proposalItemName} numberOfLines={1}>
+                                  {it.name}
+                                </Text>
                                 <Text style={styles.proposalItemAmt}>
                                   {formatMoney(
                                     it.amount,
@@ -576,6 +890,11 @@ export const AIChatScreen: React.FC = () => {
                                 </Text>
                               </View>
                             ))}
+                            {msg.proposal.items.length > 5 ? (
+                              <Text style={styles.proposalMoreItems}>
+                                +{msg.proposal.items.length - 5} more items
+                              </Text>
+                            ) : null}
                           </View>
                         ) : null}
 
@@ -594,17 +913,39 @@ export const AIChatScreen: React.FC = () => {
                             </Text>
                           </TouchableOpacity>
                         ) : (
-                          <TouchableOpacity
-                            style={styles.applyBtn}
-                            onPress={() =>
-                              applyExpenseProposal(
-                                msg.id,
-                                msg.proposal as ExpenseProposal
-                              )
-                            }
-                          >
-                            <Text style={styles.applyBtnText}>Add to expenses</Text>
-                          </TouchableOpacity>
+                          <View style={styles.proposalActionStack}>
+                            <TouchableOpacity
+                              style={styles.applyBtn}
+                              onPress={() =>
+                                openExpenseReview(
+                                  msg.id,
+                                  msg.proposal as ExpenseProposal
+                                )
+                              }
+                            >
+                              <Text style={styles.applyBtnText}>
+                                {msg.proposal.items && msg.proposal.items.length > 0
+                                  ? 'Split by item & add'
+                                  : 'Review & add to expenses'}
+                              </Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              style={styles.replaceSubtleBtn}
+                              onPress={() =>
+                                applyExpenseProposal(
+                                  msg.id,
+                                  msg.proposal as ExpenseProposal
+                                )
+                              }
+                            >
+                              <Text style={styles.replaceSubtleText}>
+                                {msg.proposal.customShares &&
+                                Object.keys(msg.proposal.customShares).length > 0
+                                  ? 'Add as proposed'
+                                  : 'Quick add equal split'}
+                              </Text>
+                            </TouchableOpacity>
+                          </View>
                         )}
                       </View>
                     ) : null}
@@ -878,6 +1219,267 @@ export const AIChatScreen: React.FC = () => {
         >
           <Text style={styles.sourceCancelText}>Cancel</Text>
         </TouchableOpacity>
+      </AnimatedSheetModal>
+
+      {/* Interactive Review & Split Modal before adding expense from chat */}
+      <AnimatedSheetModal
+        visible={Boolean(reviewContext)}
+        onClose={() => setReviewContext(null)}
+        sheetStyle={{ maxHeight: '88%' }}
+      >
+        {reviewContext ? (
+          <ScrollView
+            showsVerticalScrollIndicator={false}
+            contentContainerStyle={{ gap: 11 }}
+          >
+            <View style={styles.reviewHeaderRow}>
+              <Text style={styles.sourceSheetTitle}>Review & Split</Text>
+              <Text style={styles.reviewSubHint}>
+                Finalize before saving & emailing crew
+              </Text>
+            </View>
+
+            {reviewContext.proposal.receiptUri ? (
+              <View style={styles.reviewReceiptRow}>
+                <Image
+                  source={{ uri: reviewContext.proposal.receiptUri }}
+                  style={styles.reviewReceiptThumb}
+                />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.reviewReceiptTitle}>Receipt photo attached</Text>
+                  <Text style={styles.reviewReceiptSub}>
+                    Will upload & attach to split emails
+                  </Text>
+                </View>
+              </View>
+            ) : null}
+
+            <TextInput
+              style={styles.reviewInput}
+              placeholder="Expense name"
+              placeholderTextColor={COLORS.inkMuted}
+              value={reviewTitle}
+              onChangeText={setReviewTitle}
+            />
+            <TextInput
+              style={styles.reviewInput}
+              placeholder={`Grand total incl. tax/tip (${reviewContext.proposal.currency})`}
+              placeholderTextColor={COLORS.inkMuted}
+              keyboardType="decimal-pad"
+              value={reviewAmount}
+              onChangeText={setReviewAmount}
+            />
+
+            <Text style={styles.reviewFieldLabel}>Paid by</Text>
+            <View style={styles.reviewWrapRow}>
+              {draftTrip.members.map((m) => {
+                const active = reviewPaidById === m.id;
+                return (
+                  <TouchableOpacity
+                    key={m.id}
+                    style={[styles.reviewChip, active && styles.reviewChipActive]}
+                    onPress={() => setReviewPaidById(m.id)}
+                  >
+                    <Text
+                      style={[
+                        styles.reviewChipText,
+                        active && styles.reviewChipTextActive,
+                      ]}
+                    >
+                      {m.name}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <Text style={styles.reviewFieldLabel}>Split method</Text>
+            <View style={styles.reviewModeBar}>
+              {(['equal', 'exact', 'itemized'] as ReviewSplitMode[]).map((mode) => {
+                const active = reviewSplitMode === mode;
+                return (
+                  <TouchableOpacity
+                    key={mode}
+                    style={[
+                      styles.reviewModeBtn,
+                      active && styles.reviewModeBtnActive,
+                    ]}
+                    onPress={() => setReviewSplitMode(mode)}
+                  >
+                    <Text
+                      style={[
+                        styles.reviewModeText,
+                        active && styles.reviewModeTextActive,
+                      ]}
+                    >
+                      {mode === 'equal'
+                        ? 'Equal'
+                        : mode === 'exact'
+                          ? 'Exact'
+                          : 'By item'}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            {reviewSplitMode === 'equal' ? (
+              <View style={styles.reviewWrapRow}>
+                {draftTrip.members.map((m) => {
+                  const active = reviewSplitIds.includes(m.id);
+                  return (
+                    <TouchableOpacity
+                      key={m.id}
+                      style={[styles.reviewChip, active && styles.reviewChipActive]}
+                      onPress={() => toggleReviewSplitMember(m.id)}
+                    >
+                      <Text
+                        style={[
+                          styles.reviewChipText,
+                          active && styles.reviewChipTextActive,
+                        ]}
+                      >
+                        {m.name}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            ) : reviewSplitMode === 'exact' ? (
+              <View style={{ gap: 8 }}>
+                <View style={styles.reviewExactHeader}>
+                  <Text style={styles.reviewSubHint}>Enter each person's share</Text>
+                  <TouchableOpacity onPress={fillReviewExactEvenly}>
+                    <Text style={styles.reviewActionLink}>Fill evenly</Text>
+                  </TouchableOpacity>
+                </View>
+                {draftTrip.members.map((m) => (
+                  <View key={m.id} style={styles.reviewExactRow}>
+                    <Text style={styles.reviewExactName}>{m.name}</Text>
+                    <TextInput
+                      style={styles.reviewExactInput}
+                      placeholder="0.00"
+                      placeholderTextColor={COLORS.inkMuted}
+                      keyboardType="decimal-pad"
+                      value={reviewExactDraft[m.id] ?? ''}
+                      onChangeText={(txt) =>
+                        setReviewExactDraft((prev) => ({ ...prev, [m.id]: txt }))
+                      }
+                    />
+                  </View>
+                ))}
+              </View>
+            ) : (
+              <View style={{ gap: 8 }}>
+                <Text style={styles.reviewSubHint}>
+                  Tap who shared each item. Tax, tip & delivery scale proportionally to match the grand total.
+                </Text>
+                {reviewItems.map((it) => (
+                  <View key={it.id} style={styles.reviewItemCard}>
+                    <View style={styles.reviewItemTop}>
+                      <TextInput
+                        style={[styles.reviewInput, { flex: 1, minWidth: 0, paddingVertical: 8 }]}
+                        placeholder="Item name"
+                        placeholderTextColor={COLORS.inkMuted}
+                        value={it.name}
+                        onChangeText={(name) => updateReviewItem(it.id, { name })}
+                      />
+                      <TextInput
+                        style={[
+                          styles.reviewInput,
+                          { width: 84, paddingVertical: 8, textAlign: 'right' },
+                        ]}
+                        placeholder="0.00"
+                        placeholderTextColor={COLORS.inkMuted}
+                        keyboardType="decimal-pad"
+                        value={it.amountText}
+                        onChangeText={(amountText) =>
+                          updateReviewItem(it.id, { amountText })
+                        }
+                      />
+                      {reviewItems.length > 1 ? (
+                        <TouchableOpacity
+                          onPress={() => removeReviewItemRow(it.id)}
+                          style={{ padding: 4 }}
+                        >
+                          <Ionicons name="close" size={16} color={COLORS.inkMuted} />
+                        </TouchableOpacity>
+                      ) : null}
+                    </View>
+                    <View style={styles.reviewWrapRow}>
+                      {draftTrip.members.map((m) => {
+                        const on = it.assignedToIds.includes(m.id);
+                        return (
+                          <TouchableOpacity
+                            key={m.id}
+                            style={[
+                              styles.reviewAssigneePill,
+                              on && { backgroundColor: m.color, borderColor: m.color },
+                            ]}
+                            onPress={() => toggleReviewItemMember(it.id, m.id)}
+                          >
+                            <Text
+                              style={[
+                                styles.reviewAssigneeText,
+                                on && { color: COLORS.onPrimary },
+                              ]}
+                            >
+                              {m.name}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ))}
+
+                <TouchableOpacity onPress={addReviewItemRow} style={{ alignSelf: 'flex-end' }}>
+                  <Text style={styles.reviewActionLink}>+ Add item</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+
+            {/* Live per-person final shares preview */}
+            {Object.keys(reviewPreviewShares).length > 0 ? (
+              <View style={styles.reviewPreviewBox}>
+                <Text style={styles.reviewFieldLabel}>Final split preview</Text>
+                <View style={styles.proposalSharesRow}>
+                  {Object.entries(reviewPreviewShares).map(([mId, amt]) => (
+                    <View key={mId} style={styles.proposalSharePill}>
+                      <Text style={styles.proposalSharePillText}>
+                        {memberById(mId)?.name}:{' '}
+                        {formatMoney(amt, reviewContext.proposal.currency)}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              </View>
+            ) : null}
+
+            <TextInput
+              style={styles.reviewInput}
+              placeholder="Notes (optional)"
+              placeholderTextColor={COLORS.inkMuted}
+              value={reviewNotes}
+              onChangeText={setReviewNotes}
+            />
+
+            <View style={styles.reviewActionsRow}>
+              <TouchableOpacity
+                style={styles.reviewCancelBtn}
+                onPress={() => setReviewContext(null)}
+              >
+                <Text style={styles.sourceCancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.reviewConfirmBtn}
+                onPress={confirmExpenseReview}
+              >
+                <Text style={styles.applyBtnText}>Confirm & add split</Text>
+              </TouchableOpacity>
+            </View>
+          </ScrollView>
+        ) : null}
       </AnimatedSheetModal>
     </View>
   );
@@ -1302,5 +1904,215 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     fontWeight: '600',
     color: COLORS.inkSecondary,
+  },
+  proposalSharesRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  proposalSharePill: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  proposalSharePillText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: COLORS.ink,
+  },
+  proposalMoreItems: {
+    fontSize: 11.5,
+    color: COLORS.inkMuted,
+    marginTop: 2,
+  },
+  reviewHeaderRow: {
+    gap: 2,
+  },
+  reviewSubHint: {
+    fontSize: 12,
+    color: COLORS.inkSecondary,
+    lineHeight: 16,
+  },
+  reviewReceiptRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 9,
+    borderRadius: 12,
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  reviewReceiptThumb: {
+    width: 40,
+    height: 40,
+    borderRadius: 8,
+    backgroundColor: COLORS.surfaceMuted,
+  },
+  reviewReceiptTitle: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.ink,
+  },
+  reviewReceiptSub: {
+    fontSize: 11.5,
+    color: COLORS.inkSecondary,
+  },
+  reviewInput: {
+    backgroundColor: COLORS.bg,
+    borderRadius: 12,
+    paddingHorizontal: 13,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: COLORS.ink,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  reviewFieldLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: COLORS.inkSecondary,
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  reviewWrapRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 7,
+  },
+  reviewChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  reviewChipActive: {
+    backgroundColor: COLORS.primary,
+    borderColor: COLORS.primary,
+  },
+  reviewChipText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.inkSecondary,
+  },
+  reviewChipTextActive: {
+    color: COLORS.onPrimary,
+  },
+  reviewModeBar: {
+    flexDirection: 'row',
+    backgroundColor: COLORS.bg,
+    borderRadius: 12,
+    padding: 3,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  reviewModeBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: 9,
+    alignItems: 'center',
+  },
+  reviewModeBtnActive: {
+    backgroundColor: COLORS.primary,
+  },
+  reviewModeText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: COLORS.inkSecondary,
+  },
+  reviewModeTextActive: {
+    color: COLORS.onPrimary,
+  },
+  reviewExactHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  reviewActionLink: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: COLORS.accent,
+  },
+  reviewExactRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  reviewExactName: {
+    fontSize: 14,
+    fontWeight: '500',
+    color: COLORS.ink,
+    flex: 1,
+  },
+  reviewExactInput: {
+    width: 96,
+    backgroundColor: COLORS.bg,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 14,
+    color: COLORS.ink,
+    textAlign: 'right',
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  reviewItemCard: {
+    backgroundColor: COLORS.bg,
+    borderRadius: 12,
+    padding: 10,
+    gap: 8,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  reviewItemTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  reviewAssigneePill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: COLORS.surface,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  reviewAssigneeText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.inkSecondary,
+  },
+  reviewPreviewBox: {
+    padding: 11,
+    borderRadius: 12,
+    backgroundColor: COLORS.surfaceMuted,
+    gap: 7,
+  },
+  reviewActionsRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 4,
+  },
+  reviewCancelBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 11,
+    backgroundColor: COLORS.surfaceMuted,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  reviewConfirmBtn: {
+    flex: 2,
+    paddingVertical: 12,
+    borderRadius: 11,
+    backgroundColor: COLORS.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });
