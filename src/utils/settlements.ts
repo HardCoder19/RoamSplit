@@ -21,119 +21,294 @@ export function formatMoney(amount: number, currency = 'USD'): string {
   return amount < 0 ? `-${symbol}${formatted}` : `${symbol}${formatted}`;
 }
 
+export function roundCents(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function toCents(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 100);
+}
+
+function fromCents(cents: number): number {
+  return Math.round(cents) / 100;
+}
+
+/**
+ * Largest-remainder (Hamilton) integer-cent allocation.
+ * Guarantees sum of allocated cents equals targetCents exactly with zero penny drift.
+ */
+function allocateCentsByWeights(
+  weights: Array<{ id: string; weight: number }>,
+  targetCents: number
+): Record<string, number> {
+  const positive = weights.filter((w) => w.weight > 0);
+  if (positive.length === 0 || targetCents <= 0) return {};
+
+  const weightSum = positive.reduce((sum, w) => sum + w.weight, 0);
+  const entries = positive.map((w, index) => {
+    const exact = (w.weight / weightSum) * targetCents;
+    const floor = Math.floor(exact);
+    return {
+      id: w.id,
+      floor,
+      remainder: exact - floor,
+      index,
+    };
+  });
+
+  let allocated = entries.reduce((sum, e) => sum + e.floor, 0);
+  let leftover = targetCents - allocated;
+
+  // Give remaining pennies to whoever has the largest fractional remainder
+  const byRemainder = [...entries].sort(
+    (a, b) => b.remainder - a.remainder || a.index - b.index
+  );
+  for (let i = 0; i < leftover && i < byRemainder.length; i++) {
+    byRemainder[i].floor += 1;
+    allocated += 1;
+  }
+
+  const result: Record<string, number> = {};
+  for (const e of entries) {
+    result[e.id] = e.floor;
+  }
+  return result;
+}
+
+/**
+ * Calculates exact integer-cent balances for all active trip members.
+ * Preserves the strict zero-sum invariant (sum(netBalance) === 0):
+ * - Deduplicates participants on equal splits and allocates exact cents (no $0.01 drift)
+ * - Credits the payer only for shares owed by active crew members (preventing
+ *   orphaned balances when a past member leaves or is removed from the trip)
+ * - Only applies settlements where both members are active
+ */
 export function calculateMemberBalances(
   members: Friend[],
   expenses: Expense[],
   settlements: SettlementRecord[]
 ): MemberBalance[] {
-  const paidMap: Record<string, number> = {};
-  const owedMap: Record<string, number> = {};
-  const netMap: Record<string, number> = {};
+  const paidCents: Record<string, number> = {};
+  const owedCents: Record<string, number> = {};
+  const netCents: Record<string, number> = {};
 
   for (const m of members) {
-    paidMap[m.id] = 0;
-    owedMap[m.id] = 0;
-    netMap[m.id] = 0;
+    paidCents[m.id] = 0;
+    owedCents[m.id] = 0;
+    netCents[m.id] = 0;
   }
 
   for (const exp of expenses) {
-    if (exp.amount <= 0) continue;
+    const expTotalCents = toCents(exp.amount);
+    if (expTotalCents <= 0) continue;
 
-    if (paidMap[exp.paidById] !== undefined) {
-      paidMap[exp.paidById] += exp.amount;
-      netMap[exp.paidById] += exp.amount;
-    }
+    const payerActive = paidCents[exp.paidById] !== undefined;
+    if (!payerActive) continue;
+
+    let activeOwedTotalCents = 0;
 
     if (exp.customShares && Object.keys(exp.customShares).length > 0) {
       for (const [memberId, share] of Object.entries(exp.customShares)) {
-        if (owedMap[memberId] !== undefined) {
-          owedMap[memberId] += share;
-          netMap[memberId] -= share;
+        const shareCents = toCents(share);
+        if (owedCents[memberId] !== undefined && shareCents > 0) {
+          owedCents[memberId] += shareCents;
+          netCents[memberId] -= shareCents;
+          activeOwedTotalCents += shareCents;
         }
       }
     } else {
-      const participants = exp.splitBetweenIds.filter(
-        (id) => owedMap[id] !== undefined
+      const participants = Array.from(
+        new Set(exp.splitBetweenIds.filter((id) => owedCents[id] !== undefined))
       );
       if (participants.length > 0) {
-        const share = exp.amount / participants.length;
-        for (const id of participants) {
-          owedMap[id] += share;
-          netMap[id] -= share;
+        const perMemberCents = allocateCentsByWeights(
+          participants.map((id) => ({ id, weight: 1 })),
+          expTotalCents
+        );
+        for (const [id, shareCents] of Object.entries(perMemberCents)) {
+          owedCents[id] += shareCents;
+          netCents[id] -= shareCents;
+          activeOwedTotalCents += shareCents;
         }
       }
     }
+
+    if (activeOwedTotalCents > 0) {
+      paidCents[exp.paidById] += expTotalCents;
+      // Credit net balance by activeOwedTotalCents so sum(netCents) is strictly 0
+      // even if an expense previously included a member who has since been removed.
+      netCents[exp.paidById] += activeOwedTotalCents;
+    }
   }
 
-  // Apply recorded settlements: if A pays B $X, A's net increases by X and B's decreases by X
+  // Apply recorded settlements between active members
   for (const s of settlements) {
-    if (netMap[s.fromId] !== undefined) {
-      netMap[s.fromId] += s.amount;
-    }
-    if (netMap[s.toId] !== undefined) {
-      netMap[s.toId] -= s.amount;
+    const amountCents = toCents(s.amount);
+    if (amountCents <= 0) continue;
+    if (netCents[s.fromId] !== undefined && netCents[s.toId] !== undefined) {
+      netCents[s.fromId] += amountCents;
+      netCents[s.toId] -= amountCents;
     }
   }
 
   return members.map((m) => ({
     memberId: m.id,
-    totalPaid: roundCents(paidMap[m.id] ?? 0),
-    totalOwed: roundCents(owedMap[m.id] ?? 0),
-    netBalance: roundCents(netMap[m.id] ?? 0),
+    totalPaid: fromCents(paidCents[m.id] ?? 0),
+    totalOwed: fromCents(owedCents[m.id] ?? 0),
+    netBalance: fromCents(netCents[m.id] ?? 0),
   }));
 }
 
 /**
- * Greedy debt-simplification algorithm that minimizes the number of transfers
- * needed for all friends to settle up cleanly.
+ * Exact-cent debt-simplification algorithm that minimizes transfer count:
+ * 1. Exact 1-to-1 pair matches (debtor === creditor) settle directly
+ * 2. Exact 2-to-1 and 1-to-2 subset matches settle without unnecessary splits
+ * 3. Largest-first greedy resolves remaining balances cleanly to the exact cent
  */
 export function computeMinimalTransfers(
   balances: MemberBalance[]
 ): SuggestedTransfer[] {
   const debtors = balances
-    .filter((b) => b.netBalance < -0.01)
-    .map((b) => ({ id: b.memberId, remaining: roundCents(-b.netBalance) }))
+    .map((b) => ({ id: b.memberId, remaining: toCents(-b.netBalance) }))
+    .filter((d) => d.remaining >= 1)
     .sort((a, b) => b.remaining - a.remaining);
 
   const creditors = balances
-    .filter((b) => b.netBalance > 0.01)
-    .map((b) => ({ id: b.memberId, remaining: roundCents(b.netBalance) }))
+    .map((b) => ({ id: b.memberId, remaining: toCents(b.netBalance) }))
+    .filter((c) => c.remaining >= 1)
     .sort((a, b) => b.remaining - a.remaining);
 
   const transfers: SuggestedTransfer[] = [];
+
+  // Pass 1: Exact 1-to-1 pair matches
+  for (const d of debtors) {
+    if (d.remaining < 1) continue;
+    const exactCreditor = creditors.find(
+      (c) => c.remaining >= 1 && c.remaining === d.remaining
+    );
+    if (exactCreditor) {
+      transfers.push({
+        fromId: d.id,
+        toId: exactCreditor.id,
+        amount: fromCents(d.remaining),
+      });
+      d.remaining = 0;
+      exactCreditor.remaining = 0;
+    }
+  }
+
+  // Pass 2: Exact 2-debtors -> 1-creditor and 1-debtor -> 2-creditors matches
+  if (debtors.length <= 16 && creditors.length <= 16) {
+    let matched = true;
+    while (matched) {
+      matched = false;
+
+      // 2 debtors sum exactly to 1 creditor
+      for (const c of creditors) {
+        if (c.remaining < 1) continue;
+        let foundPair: [number, number] | null = null;
+        for (let i = 0; i < debtors.length && !foundPair; i++) {
+          if (debtors[i].remaining < 1) continue;
+          for (let j = i + 1; j < debtors.length; j++) {
+            if (debtors[j].remaining < 1) continue;
+            if (debtors[i].remaining + debtors[j].remaining === c.remaining) {
+              foundPair = [i, j];
+              break;
+            }
+          }
+        }
+        if (foundPair) {
+          const [i, j] = foundPair;
+          transfers.push({
+            fromId: debtors[i].id,
+            toId: c.id,
+            amount: fromCents(debtors[i].remaining),
+          });
+          transfers.push({
+            fromId: debtors[j].id,
+            toId: c.id,
+            amount: fromCents(debtors[j].remaining),
+          });
+          debtors[i].remaining = 0;
+          debtors[j].remaining = 0;
+          c.remaining = 0;
+          matched = true;
+        }
+      }
+
+      // 1 debtor equals sum of 2 creditors
+      for (const d of debtors) {
+        if (d.remaining < 1) continue;
+        let foundPair: [number, number] | null = null;
+        for (let i = 0; i < creditors.length && !foundPair; i++) {
+          if (creditors[i].remaining < 1) continue;
+          for (let j = i + 1; j < creditors.length; j++) {
+            if (creditors[j].remaining < 1) continue;
+            if (creditors[i].remaining + creditors[j].remaining === d.remaining) {
+              foundPair = [i, j];
+              break;
+            }
+          }
+        }
+        if (foundPair) {
+          const [i, j] = foundPair;
+          transfers.push({
+            fromId: d.id,
+            toId: creditors[i].id,
+            amount: fromCents(creditors[i].remaining),
+          });
+          transfers.push({
+            fromId: d.id,
+            toId: creditors[j].id,
+            amount: fromCents(creditors[j].remaining),
+          });
+          creditors[i].remaining = 0;
+          creditors[j].remaining = 0;
+          d.remaining = 0;
+          matched = true;
+        }
+      }
+    }
+  }
+
+  // Pass 3: Largest-first greedy for remaining balances
+  const remDebtors = debtors
+    .filter((d) => d.remaining >= 1)
+    .sort((a, b) => b.remaining - a.remaining);
+  const remCreditors = creditors
+    .filter((c) => c.remaining >= 1)
+    .sort((a, b) => b.remaining - a.remaining);
+
   let i = 0;
   let j = 0;
+  while (i < remDebtors.length && j < remCreditors.length) {
+    const debtor = remDebtors[i];
+    const creditor = remCreditors[j];
+    const amountCents = Math.min(debtor.remaining, creditor.remaining);
 
-  while (i < debtors.length && j < creditors.length) {
-    const debtor = debtors[i];
-    const creditor = creditors[j];
-    const amount = roundCents(Math.min(debtor.remaining, creditor.remaining));
-
-    if (amount > 0.01) {
+    if (amountCents >= 1) {
       transfers.push({
         fromId: debtor.id,
         toId: creditor.id,
-        amount,
+        amount: fromCents(amountCents),
       });
     }
 
-    debtor.remaining = roundCents(debtor.remaining - amount);
-    creditor.remaining = roundCents(creditor.remaining - amount);
+    debtor.remaining -= amountCents;
+    creditor.remaining -= amountCents;
 
-    if (debtor.remaining <= 0.01) i++;
-    if (creditor.remaining <= 0.01) j++;
+    if (debtor.remaining < 1) i++;
+    if (creditor.remaining < 1) j++;
   }
 
   return transfers;
 }
 
-export function roundCents(value: number): number {
-  return Math.round(value * 100) / 100;
-}
-
 /**
  * Computes exact per-member shares from itemized receipt rows, scaling
  * proportionally if the bill grand total includes tax/tip beyond item subtotals.
+ * Uses largest-remainder integer-cent allocation so shares always sum to target exactly.
  */
 export function computeCustomSharesFromItems(
   items: ExpenseLineItem[],
@@ -143,12 +318,14 @@ export function computeCustomSharesFromItems(
   const rawTotals: Record<string, number> = {};
   let itemsSum = 0;
 
+  const uniqueFallback = Array.from(new Set(fallbackMemberIds));
+
   for (const item of items) {
     if (!Number.isFinite(item.amount) || item.amount <= 0) continue;
     const assignees =
       item.assignedToIds && item.assignedToIds.length > 0
-        ? item.assignedToIds
-        : fallbackMemberIds;
+        ? Array.from(new Set(item.assignedToIds))
+        : uniqueFallback;
     if (assignees.length === 0) continue;
 
     const perPerson = item.amount / assignees.length;
@@ -161,28 +338,15 @@ export function computeCustomSharesFromItems(
   const memberIds = Object.keys(rawTotals);
   if (memberIds.length === 0) return {};
 
-  const target = totalAmount > 0 ? totalAmount : itemsSum;
-  const scale = itemsSum > 0 ? target / itemsSum : 1;
+  const targetCents = toCents(totalAmount > 0 ? totalAmount : itemsSum);
+  const allocatedCents = allocateCentsByWeights(
+    memberIds.map((id) => ({ id, weight: rawTotals[id] })),
+    targetCents
+  );
 
   const shares: Record<string, number> = {};
-  let running = 0;
-  let largestId = memberIds[0];
-  let largestVal = -1;
-
-  for (const id of memberIds) {
-    const val = roundCents(rawTotals[id] * scale);
-    shares[id] = val;
-    running = roundCents(running + val);
-    if (val > largestVal) {
-      largestVal = val;
-      largestId = id;
-    }
+  for (const [id, cents] of Object.entries(allocatedCents)) {
+    shares[id] = fromCents(cents);
   }
-
-  const diff = roundCents(target - running);
-  if (Math.abs(diff) > 0 && Math.abs(diff) <= 0.1 && largestId) {
-    shares[largestId] = roundCents(shares[largestId] + diff);
-  }
-
   return shares;
 }

@@ -1,6 +1,5 @@
 import React from 'react';
 import { StyleSheet, TouchableOpacity, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
 import { MemberAvatar } from './MemberAvatar';
 import { COLORS } from '../theme/colors';
 import { Friend } from '../types';
@@ -14,8 +13,8 @@ interface MemberSelectAvatarProps {
 
 /**
  * Circular profile-photo toggle used to assign crew members to itemized expense lines.
- * Displays the member's real profile picture (or clean monochrome monogram fallback)
- * with a crisp accent selection ring + checkmark badge when selected, and dimmed when unselected.
+ * Shows the member's profile photo (or clean monochrome monogram fallback)
+ * inside a saffron-orange ring when selected, and dimmed when unselected.
  */
 export const MemberSelectAvatar: React.FC<MemberSelectAvatarProps> = ({
   member,
@@ -50,11 +49,6 @@ export const MemberSelectAvatar: React.FC<MemberSelectAvatarProps> = ({
           size={size}
         />
       </View>
-      {selected ? (
-        <View style={styles.checkBadge}>
-          <Ionicons name="checkmark" size={9} color={COLORS.onPrimary} />
-        </View>
-      ) : null}
     </TouchableOpacity>
   );
 };
@@ -64,22 +58,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 2,
-    position: 'relative',
   },
   dimmed: {
     opacity: 0.35,
-  },
-  checkBadge: {
-    position: 'absolute',
-    right: -2,
-    bottom: -2,
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: COLORS.accent,
-    borderWidth: 1.5,
-    borderColor: COLORS.surface,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
 });
