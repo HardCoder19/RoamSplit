@@ -365,3 +365,169 @@ create policy "avatars_owner_delete"
     bucket_id = 'avatars'
     and (storage.foldername(name))[1] = (select auth.uid())::text
   );
+
+
+-- 6. Automatic split email notifications (Postgres trigger + pg_net -> notify-expense-split Edge Function)
+create extension if not exists pg_net;
+
+create table if not exists public.expense_email_notifications (
+  trip_id text not null references public.trip_snapshots(id) on delete cascade,
+  expense_id text not null,
+  member_id text not null,
+  recipient_email text not null,
+  role text not null check (role in ('creator', 'participant')),
+  sent_at timestamptz not null default now(),
+  primary key (trip_id, expense_id, member_id)
+);
+
+alter table public.expense_email_notifications enable row level security;
+
+create or replace function public.verify_notify_webhook_secret(p_secret text)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_expected text;
+begin
+  if p_secret is null or length(p_secret) = 0 then
+    return false;
+  end if;
+
+  select decrypted_secret into v_expected
+  from vault.decrypted_secrets
+  where name = 'notify_webhook_secret'
+  limit 1;
+
+  if v_expected is null then
+    return false;
+  end if;
+
+  return p_secret = v_expected;
+end;
+$$;
+
+revoke all on function public.verify_notify_webhook_secret(text) from public, anon, authenticated;
+grant execute on function public.verify_notify_webhook_secret(text) to service_role;
+
+create or replace function public.notify_on_expense_split_change()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_new_expenses jsonb := coalesce(new.payload->'expenses', '[]'::jsonb);
+  v_old_expenses jsonb := case when tg_op = 'UPDATE' then coalesce(old.payload->'expenses', '[]'::jsonb) else '[]'::jsonb end;
+  v_exp jsonb;
+  v_old_exp jsonb;
+  v_exp_id text;
+  v_new_members jsonb;
+  v_old_members jsonb;
+  v_added_members jsonb;
+  v_events jsonb := '[]'::jsonb;
+  v_secret text;
+begin
+  if jsonb_typeof(v_new_expenses) <> 'array' or jsonb_array_length(v_new_expenses) = 0 then
+    return new;
+  end if;
+
+  if tg_op = 'UPDATE' and v_new_expenses = v_old_expenses then
+    return new;
+  end if;
+
+  for v_exp in select * from jsonb_array_elements(v_new_expenses)
+  loop
+    v_exp_id := v_exp->>'id';
+    if v_exp_id is null or length(v_exp_id) = 0 then
+      continue;
+    end if;
+
+    v_old_exp := null;
+    if jsonb_typeof(v_old_expenses) = 'array' then
+      select elem into v_old_exp
+      from jsonb_array_elements(v_old_expenses) elem
+      where elem->>'id' = v_exp_id
+      limit 1;
+    end if;
+
+    if v_old_exp is null then
+      v_events := v_events || jsonb_build_array(
+        jsonb_build_object(
+          'expenseId', v_exp_id,
+          'isNewExpense', true,
+          'addedMemberIds', '[]'::jsonb
+        )
+      );
+    else
+      select coalesce(jsonb_agg(distinct mid), '[]'::jsonb)
+      into v_new_members
+      from (
+        select jsonb_array_elements_text(coalesce(v_exp->'splitBetweenIds', '[]'::jsonb)) as mid
+        union
+        select jsonb_object_keys(coalesce(v_exp->'customShares', '{}'::jsonb)) as mid
+      ) nm;
+
+      select coalesce(jsonb_agg(distinct mid), '[]'::jsonb)
+      into v_old_members
+      from (
+        select jsonb_array_elements_text(coalesce(v_old_exp->'splitBetweenIds', '[]'::jsonb)) as mid
+        union
+        select jsonb_object_keys(coalesce(v_old_exp->'customShares', '{}'::jsonb)) as mid
+      ) om;
+
+      select coalesce(jsonb_agg(m), '[]'::jsonb)
+      into v_added_members
+      from jsonb_array_elements_text(v_new_members) m
+      where not (v_old_members ? m);
+
+      if jsonb_array_length(v_added_members) > 0 then
+        v_events := v_events || jsonb_build_array(
+          jsonb_build_object(
+            'expenseId', v_exp_id,
+            'isNewExpense', false,
+            'addedMemberIds', v_added_members
+          )
+        );
+      end if;
+    end if;
+  end loop;
+
+  if jsonb_array_length(v_events) > 0 then
+    select decrypted_secret into v_secret
+    from vault.decrypted_secrets
+    where name = 'notify_webhook_secret'
+    limit 1;
+
+    if v_secret is not null then
+      begin
+        perform net.http_post(
+          url := 'https://zrgwcqmrzncmkmayvxzp.supabase.co/functions/v1/notify-expense-split',
+          headers := jsonb_build_object(
+            'Content-Type', 'application/json',
+            'x-webhook-secret', v_secret
+          ),
+          body := jsonb_build_object(
+            'tripId', new.id,
+            'actorUserId', auth.uid(),
+            'events', v_events
+          ),
+          timeout_milliseconds := 20000
+        );
+      exception when others then
+        null;
+      end;
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+revoke all on function public.notify_on_expense_split_change() from public, anon, authenticated;
+
+drop trigger if exists trg_notify_on_expense_split_change on public.trip_snapshots;
+create trigger trg_notify_on_expense_split_change
+  after insert or update on public.trip_snapshots
+  for each row execute function public.notify_on_expense_split_change();
