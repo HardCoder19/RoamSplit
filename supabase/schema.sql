@@ -531,3 +531,16 @@ drop trigger if exists trg_notify_on_expense_split_change on public.trip_snapsho
 create trigger trg_notify_on_expense_split_change
   after insert or update on public.trip_snapshots
   for each row execute function public.notify_on_expense_split_change();
+
+
+-- 7. Place photo cache for Google Places API (New) lookups (service_role only via place-photo Edge Function)
+create table if not exists public.place_photo_cache (
+  cache_key text primary key,
+  query text not null,
+  photo_url text,
+  place_name text,
+  source text not null default 'google_places',
+  updated_at timestamptz not null default now()
+);
+
+alter table public.place_photo_cache enable row level security;

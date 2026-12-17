@@ -186,9 +186,13 @@ export const AnimatedJourneyTheater: React.FC<Props> = ({
       <View style={styles.sceneWrapper}>
         <LocationPhotoBackdrop
           placeName={activeStop.placeName}
+          title={activeStop.title}
+          mapLocation={activeStop.mapLocation}
           country={activeStop.country}
           theme={activeStop.theme}
           imageUrl={activeStop.imageUrl}
+          lat={activeStop.lat}
+          lng={activeStop.lng}
           height={232}
           blurBottomHeight={132}
         />

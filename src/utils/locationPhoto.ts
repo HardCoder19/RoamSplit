@@ -1,5 +1,6 @@
 import { Platform } from 'react-native';
 import { DestinationTheme } from '../types';
+import { supabase } from '../services/supabase';
 
 export const WIKIMEDIA_USER_AGENT = 'RoamSplit/1.0 (https://roamsplit.vercel.app)';
 
@@ -16,8 +17,22 @@ const WIKI_API_HEADERS: Record<string, string> | undefined =
         Accept: 'application/json',
       };
 
+export interface LocationPhotoInput {
+  placeName: string;
+  title?: string;
+  mapLocation?: string;
+  country?: string;
+  theme?: DestinationTheme;
+  lat?: number;
+  lng?: number;
+}
+
 const photoCache = new Map<string, string | null>();
 const inflightRequests = new Map<string, Promise<string | null>>();
+
+// If place-photo Edge Function reports GOOGLE_PLACES_API_KEY is not configured yet,
+// skip extra round-trips for a few minutes and fall back directly to Wikimedia.
+let placesUnconfiguredUntil = 0;
 
 const BAD_IMAGE_PATTERN =
   /(\.svg(\?|$)|flag[_ -]?of|coat[_ -]?of[_ -]?arms|locator|location[_ -]?map|blank[_ -]?map|district[_ -]?map|emblem|seal[_ -]?of|[/_ -](logo|diagram|chart|signature)([/_ .-]|$))/i;
@@ -38,12 +53,95 @@ interface WikiPage {
   }[];
 }
 
+function normalizeInput(
+  inputOrPlace: string | LocationPhotoInput,
+  country?: string,
+  theme?: DestinationTheme
+): LocationPhotoInput {
+  if (typeof inputOrPlace === 'string') {
+    return { placeName: inputOrPlace, country, theme };
+  }
+  return inputOrPlace;
+}
+
+function buildSpecificQuery(input: LocationPhotoInput): string {
+  const cleanMap = (input.mapLocation ?? '').trim();
+  const cleanTitle = (input.title ?? '').trim();
+  const cleanPlace = (input.placeName ?? '').trim();
+  const cleanCountry = (input.country ?? '').trim();
+
+  if (cleanMap) {
+    if (cleanCountry && !cleanMap.toLowerCase().includes(cleanCountry.toLowerCase())) {
+      return `${cleanMap}, ${cleanCountry}`;
+    }
+    return cleanMap;
+  }
+
+  if (cleanTitle && cleanPlace) {
+    const titleLower = cleanTitle.toLowerCase();
+    const placeLower = cleanPlace.toLowerCase();
+    const base = titleLower.includes(placeLower)
+      ? cleanTitle
+      : `${cleanTitle}, ${cleanPlace}`;
+    if (cleanCountry && !base.toLowerCase().includes(cleanCountry.toLowerCase())) {
+      return `${base}, ${cleanCountry}`;
+    }
+    return base;
+  }
+
+  const base = cleanTitle || cleanPlace;
+  if (cleanCountry && base && !base.toLowerCase().includes(cleanCountry.toLowerCase())) {
+    return `${base}, ${cleanCountry}`;
+  }
+  return base;
+}
+
+function buildCacheKey(input: LocationPhotoInput): string {
+  const specific = buildSpecificQuery(input).toLowerCase();
+  const place = (input.placeName ?? '').trim().toLowerCase();
+  const country = (input.country ?? '').trim().toLowerCase();
+  return `${specific}|${place}|${country}`;
+}
+
 function isUsablePhotoUrl(url: string | undefined, width?: number, height?: number): url is string {
   if (!url) return false;
   if (BAD_IMAGE_PATTERN.test(url)) return false;
   if (!/\.(jpe?g|webp|png)(\?|$)/i.test(url)) return false;
   if (width && height && width < 240) return false;
   return true;
+}
+
+async function fetchGooglePlacePhoto(
+  query: string,
+  lat?: number,
+  lng?: number,
+  forceRefresh = false
+): Promise<string | null> {
+  if (!supabase || !query.trim()) return null;
+  if (!forceRefresh && Date.now() < placesUnconfiguredUntil) return null;
+
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData.session) return null;
+
+    const { data, error } = await supabase.functions.invoke('place-photo', {
+      body: {
+        query,
+        lat: Number.isFinite(lat) ? lat : undefined,
+        lng: Number.isFinite(lng) ? lng : undefined,
+        forceRefresh,
+      },
+    });
+
+    if (error || !data) return null;
+    if (data.configured === false) {
+      placesUnconfiguredUntil = Date.now() + 5 * 60 * 1000;
+      return null;
+    }
+    return typeof data.url === 'string' && data.url.startsWith('http') ? data.url : null;
+  } catch {
+    return null;
+  }
 }
 
 async function searchWikipediaPhoto(
@@ -146,30 +244,53 @@ async function searchCommonsPhoto(
   return { url: null, ok: true };
 }
 
-export function getCachedLocationPhoto(placeName: string, country?: string): string | null | undefined {
-  const key = `${placeName.trim().toLowerCase()}|${(country ?? '').trim().toLowerCase()}`;
-  return photoCache.get(key);
+export function getCachedLocationPhoto(
+  inputOrPlace: string | LocationPhotoInput,
+  country?: string
+): string | null | undefined {
+  const input = normalizeInput(inputOrPlace, country);
+  return photoCache.get(buildCacheKey(input));
 }
 
 export async function fetchLocationPhoto(
-  placeName: string,
+  inputOrPlace: string | LocationPhotoInput,
   country?: string,
-  _theme?: DestinationTheme
+  theme?: DestinationTheme,
+  options?: { forceRefresh?: boolean }
 ): Promise<string | null> {
-  const cleanPlace = placeName.trim();
-  const cleanCountry = (country ?? '').trim();
-  if (!cleanPlace) return null;
+  const input = normalizeInput(inputOrPlace, country, theme);
+  const cleanPlace = (input.placeName ?? '').trim();
+  const cleanCountry = (input.country ?? '').trim();
+  const specificQuery = buildSpecificQuery(input);
+  if (!specificQuery && !cleanPlace) return null;
 
-  const cacheKey = `${cleanPlace.toLowerCase()}|${cleanCountry.toLowerCase()}`;
-  if (photoCache.has(cacheKey)) {
+  const cacheKey = buildCacheKey(input);
+  if (!options?.forceRefresh && photoCache.has(cacheKey)) {
     return photoCache.get(cacheKey) ?? null;
   }
 
-  const existing = inflightRequests.get(cacheKey);
-  if (existing) return existing;
+  if (!options?.forceRefresh) {
+    const existing = inflightRequests.get(cacheKey);
+    if (existing) return existing;
+  }
 
   const task = (async (): Promise<string | null> => {
     try {
+      // 1. Primary: Google Places API (New) via cached Supabase Edge Function
+      if (specificQuery) {
+        const googleUrl = await fetchGooglePlacePhoto(
+          specificQuery,
+          input.lat,
+          input.lng,
+          Boolean(options?.forceRefresh)
+        );
+        if (googleUrl) {
+          photoCache.set(cacheKey, googleUrl);
+          return googleUrl;
+        }
+      }
+
+      // 2. Fallback: Wikipedia & Wikimedia Commons (venue-specific queries first)
       const strippedPlace = cleanPlace
         .replace(/^(arrival|departure|check-?in|stay|hotel|visit|explore)\s+(at|in|to|from)\s+/i, '')
         .trim();
@@ -177,7 +298,10 @@ export async function fetchLocationPhoto(
       const queries = Array.from(
         new Set(
           [
-            cleanCountry ? `${cleanPlace}, ${cleanCountry}` : cleanPlace,
+            specificQuery,
+            input.mapLocation?.trim(),
+            input.title?.trim(),
+            cleanCountry && cleanPlace ? `${cleanPlace}, ${cleanCountry}` : cleanPlace,
             cleanPlace,
             strippedPlace && strippedPlace !== cleanPlace ? strippedPlace : null,
             cleanPlace.split(',')[0]?.trim(),
@@ -196,11 +320,13 @@ export async function fetchLocationPhoto(
         }
       }
 
-      const commonsRes = await searchCommonsPhoto(queries[0]);
-      if (!commonsRes.ok) hadNetworkError = true;
-      if (commonsRes.url) {
-        photoCache.set(cacheKey, commonsRes.url);
-        return commonsRes.url;
+      for (const q of queries.slice(0, 2)) {
+        const commonsRes = await searchCommonsPhoto(q);
+        if (!commonsRes.ok) hadNetworkError = true;
+        if (commonsRes.url) {
+          photoCache.set(cacheKey, commonsRes.url);
+          return commonsRes.url;
+        }
       }
 
       if (cleanCountry) {
@@ -228,11 +354,28 @@ export async function fetchLocationPhoto(
 }
 
 export function prefetchLocationPhotos(
-  stops: { placeName: string; country?: string; imageUrl?: string; theme?: DestinationTheme }[]
+  stops: {
+    placeName: string;
+    title?: string;
+    mapLocation?: string;
+    country?: string;
+    imageUrl?: string;
+    theme?: DestinationTheme;
+    lat?: number;
+    lng?: number;
+  }[]
 ): void {
   stops.forEach((stop) => {
-    if (!stop.imageUrl && stop.placeName) {
-      void fetchLocationPhoto(stop.placeName, stop.country, stop.theme);
+    if (!stop.imageUrl && (stop.mapLocation || stop.title || stop.placeName)) {
+      void fetchLocationPhoto({
+        placeName: stop.placeName,
+        title: stop.title,
+        mapLocation: stop.mapLocation,
+        country: stop.country,
+        theme: stop.theme,
+        lat: stop.lat,
+        lng: stop.lng,
+      });
     }
   });
 }

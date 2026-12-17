@@ -19,9 +19,13 @@ import {
 
 interface Props {
   placeName: string;
+  title?: string;
+  mapLocation?: string;
   country?: string;
   theme: DestinationTheme;
   imageUrl?: string;
+  lat?: number;
+  lng?: number;
   height?: number;
   blurBottomHeight?: number;
 }
@@ -52,22 +56,29 @@ function buildImageSource(uri: string): ImageSourcePropType {
 
 export const LocationPhotoBackdrop: React.FC<Props> = ({
   placeName,
+  title,
+  mapLocation,
   country,
   theme,
   imageUrl,
+  lat,
+  lng,
   height = 224,
   blurBottomHeight = 126,
 }) => {
-  const initialUrl = imageUrl ?? getCachedLocationPhoto(placeName, country) ?? null;
+  const photoQuery = { placeName, title, mapLocation, country, theme, lat, lng };
+  const initialUrl = imageUrl ?? getCachedLocationPhoto(photoQuery) ?? null;
   const [resolvedUrl, setResolvedUrl] = useState<string | null>(initialUrl);
   const [loadFailed, setLoadFailed] = useState(false);
   const activeUrlRef = useRef<string | null>(initialUrl);
   const loadedUrlRef = useRef<string | null>(null);
+  const retriedRefreshRef = useRef(false);
   const fadeAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
     let active = true;
     setLoadFailed(false);
+    retriedRefreshRef.current = false;
 
     const applyUrl = (url: string | null) => {
       if (!active) return;
@@ -86,21 +97,21 @@ export const LocationPhotoBackdrop: React.FC<Props> = ({
       return;
     }
 
-    const hit = getCachedLocationPhoto(placeName, country);
+    const hit = getCachedLocationPhoto(photoQuery);
     if (hit !== undefined) {
       applyUrl(hit);
       return;
     }
 
     applyUrl(null);
-    fetchLocationPhoto(placeName, country, theme).then((url) => {
+    fetchLocationPhoto(photoQuery).then((url) => {
       applyUrl(url);
     });
 
     return () => {
       active = false;
     };
-  }, [placeName, country, theme, imageUrl, fadeAnim]);
+  }, [placeName, title, mapLocation, country, theme, imageUrl, lat, lng, fadeAnim]);
 
   const handleImageLoad = () => {
     loadedUrlRef.current = resolvedUrl;
@@ -112,16 +123,19 @@ export const LocationPhotoBackdrop: React.FC<Props> = ({
   };
 
   const handleImageError = () => {
-    if (imageUrl && resolvedUrl === imageUrl) {
-      fetchLocationPhoto(placeName, country, theme).then((fallbackUrl) => {
-        if (fallbackUrl && fallbackUrl !== imageUrl) {
-          activeUrlRef.current = fallbackUrl;
-          fadeAnim.setValue(0);
-          setResolvedUrl(fallbackUrl);
-        } else {
-          setLoadFailed(true);
+    if (!retriedRefreshRef.current) {
+      retriedRefreshRef.current = true;
+      fetchLocationPhoto(photoQuery, undefined, undefined, { forceRefresh: true }).then(
+        (fallbackUrl) => {
+          if (fallbackUrl && fallbackUrl !== resolvedUrl) {
+            activeUrlRef.current = fallbackUrl;
+            fadeAnim.setValue(0);
+            setResolvedUrl(fallbackUrl);
+          } else {
+            setLoadFailed(true);
+          }
         }
-      });
+      );
       return;
     }
     setLoadFailed(true);
