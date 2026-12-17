@@ -1,6 +1,7 @@
 import {
   AIActionProposal,
   AppSettings,
+  ChatMessage,
   DestinationTheme,
   ExpenseCategory,
   ExpenseProposal,
@@ -42,6 +43,7 @@ export interface AssistantRequest {
   prompt: string;
   trip: Trip;
   settings: AppSettings;
+  history?: ChatMessage[];
   attachment?: {
     type: 'image' | 'document';
     name: string;
@@ -123,7 +125,8 @@ ALWAYS respond with a single valid JSON object matching this exact structure (no
     }
 }
 
-CRITICAL RULES:
+- CRITICAL RULES:
+- MULTI-TURN CONVERSATION MEMORY: Always pay close attention to earlier messages in this conversation. When the user sends a follow-up like "give me more options", "any cheaper ones?", "what about near there?", or "add the second one", stay strictly on the exact same topic/cuisine/location/criteria from the previous turns and DO NOT repeat places you already suggested!
 - WHENEVER you recommend or suggest specific places, restaurants, cafes, bars, hotels, landmarks, or activities (e.g. "Suggest 2 ramen spots in Shibuya", "Where should we eat in Kyoto?", "Any cool hikes near Bali?"), ALWAYS return "action" with "kind": "append_stops" containing each recommended spot so the user can tap "Add to trip" directly! Match each stop's "day" to the matching day in the active trip if relevant.
 - Use "kind": "replace_itinerary" ONLY when the user asks to plan/generate a brand-new multi-day trip or uploads a full itinerary document.
 - Use "action": null ONLY for pure greetings/small talk or questions that do not mention any places to visit or expenses to log.
@@ -374,12 +377,76 @@ function parseJsonResponse(rawText: string): {
   return JSON.parse(cleaned);
 }
 
+type GeminiContentTurn = {
+  role: 'user' | 'model';
+  parts: Array<Record<string, unknown>>;
+};
+
+function buildConversationContents(
+  history: ChatMessage[] | undefined,
+  currentParts: Array<Record<string, unknown>>
+): GeminiContentTurn[] {
+  const recent = (history ?? [])
+    .filter((m) => m.id !== 'msg-welcome' && !m.id.startsWith('msg-err-'))
+    .slice(-12);
+
+  const turns: GeminiContentTurn[] = [];
+
+  for (const msg of recent) {
+    const role: 'user' | 'model' = msg.role === 'user' ? 'user' : 'model';
+    let text = (msg.text || '').trim();
+
+    if (role === 'user' && msg.attachment) {
+      text = `${text}${text ? '\n' : ''}[Attached ${msg.attachment.type}: ${msg.attachment.name}]`;
+    }
+
+    if (role === 'model' && msg.proposal) {
+      if (
+        msg.proposal.kind === 'append_stops' ||
+        msg.proposal.kind === 'replace_itinerary'
+      ) {
+        const names = msg.proposal.stops
+          .slice(0, 8)
+          .map((s) => `${s.title}${s.placeName ? ` (${s.placeName})` : ''}`)
+          .join(', ');
+        if (names) {
+          text = `${text}\n[Already suggested stops: ${names}]`;
+        }
+      } else if (msg.proposal.kind === 'add_expense') {
+        text = `${text}\n[Proposed expense: ${msg.proposal.title} (${msg.proposal.currency} ${msg.proposal.amount.toFixed(2)})]`;
+      }
+    }
+
+    if (!text) continue;
+
+    // Gemini multi-turn history must begin with a user turn
+    if (turns.length === 0 && role === 'model') continue;
+
+    const last = turns[turns.length - 1];
+    if (last && last.role === role) {
+      last.parts.push({ text });
+    } else {
+      turns.push({ role, parts: [{ text }] });
+    }
+  }
+
+  // Append the active user message (merging if previous turn was also user)
+  const last = turns[turns.length - 1];
+  if (last && last.role === 'user') {
+    last.parts.push(...currentParts);
+  } else {
+    turns.push({ role: 'user', parts: currentParts });
+  }
+
+  return turns;
+}
+
 /**
- * Calls Gemini 3.8 Flash either via the Supabase Edge Function (production)
+ * Calls Gemini either via the Supabase Edge Function (production)
  * or directly via the Gemini REST API (quick setup with API key).
  */
 async function callGeminiLive(req: AssistantRequest): Promise<AssistantResult> {
-  const { prompt, trip, settings, attachment } = req;
+  const { prompt, trip, settings, attachment, history } = req;
   const systemInstruction = buildSystemInstruction(trip, settings.currentUserId);
 
   const parts: Array<Record<string, unknown>> = [];
@@ -409,6 +476,8 @@ async function callGeminiLive(req: AssistantRequest): Promise<AssistantResult> {
 
   parts.push({ text: userText });
 
+  const contents = buildConversationContents(history, parts);
+
   let rawText = '';
 
   if (settings.useEdgeFunction && supabase) {
@@ -421,6 +490,7 @@ async function callGeminiLive(req: AssistantRequest): Promise<AssistantResult> {
         model: settings.geminiModel || 'gemini-3.5-flash-lite',
         systemInstruction,
         parts,
+        contents,
         responseMimeType: 'application/json',
       },
     });
@@ -442,7 +512,7 @@ async function callGeminiLive(req: AssistantRequest): Promise<AssistantResult> {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: 'user', parts }],
+        contents,
         generationConfig: {
           responseMimeType: 'application/json',
           temperature: 0.35,

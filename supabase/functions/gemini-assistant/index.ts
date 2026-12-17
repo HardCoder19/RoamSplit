@@ -39,6 +39,11 @@ interface InputPart {
   };
 }
 
+interface ContentTurn {
+  role: 'user' | 'model';
+  parts: InputPart[];
+}
+
 function normalizeModel(rawModel: unknown): string {
   if (typeof rawModel !== 'string' || !rawModel.trim()) {
     return FAST_DEFAULT_MODEL;
@@ -114,17 +119,39 @@ Deno.serve(async (req: Request) => {
       model = FAST_DEFAULT_MODEL,
       systemInstruction,
       parts,
+      contents: rawContents,
       responseMimeType = 'application/json',
     } = body;
 
-    if (!Array.isArray(parts) || parts.length === 0) {
-      return new Response(
-        JSON.stringify({ error: 'Request parts are required.' }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+    let contents: ContentTurn[] = [];
+    if (Array.isArray(rawContents) && rawContents.length > 0) {
+      contents = rawContents.filter(
+        (t: unknown): t is ContentTurn =>
+          Boolean(
+            t &&
+              typeof t === 'object' &&
+              ((t as ContentTurn).role === 'user' || (t as ContentTurn).role === 'model') &&
+              Array.isArray((t as ContentTurn).parts) &&
+              (t as ContentTurn).parts.length > 0
+          )
       );
     }
 
-    const taskType = classifyTask(parts as InputPart[]);
+    if (contents.length === 0) {
+      if (!Array.isArray(parts) || parts.length === 0) {
+        return new Response(
+          JSON.stringify({ error: 'Request parts or contents are required.' }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+      contents = [{ role: 'user', parts }];
+    }
+
+    // Classify task complexity based on the latest user turn so earlier receipt photos
+    // in conversation history never slow down quick follow-up text questions.
+    const latestUserTurn =
+      [...contents].reverse().find((t) => t.role === 'user') ?? contents[contents.length - 1];
+    const taskType = classifyTask(latestUserTurn.parts);
     const primaryModel = normalizeModel(model);
     const fallbacks = taskType === 'chat' ? CHAT_FALLBACK_MODELS : COMPLEX_FALLBACK_MODELS;
     const candidateModels = Array.from(new Set([primaryModel, ...fallbacks]));
@@ -140,7 +167,7 @@ Deno.serve(async (req: Request) => {
       try {
         const response = await ai.models.generateContent({
           model: candidate,
-          contents: [{ role: 'user', parts }],
+          contents,
           config: {
             systemInstruction,
             responseMimeType,

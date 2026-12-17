@@ -319,6 +319,7 @@ export const AIChatScreen: React.FC = () => {
         prompt: promptText,
         trip: draftTrip,
         settings,
+        history: chatMessages,
         attachment: loadedAttachment,
       });
 
